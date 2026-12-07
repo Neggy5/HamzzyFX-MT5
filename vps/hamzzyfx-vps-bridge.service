@@ -1,0 +1,18 @@
+[Unit]
+Description=HamzzyFX authenticated MT5 bridge API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hamzzyfx
+WorkingDirectory=/opt/hamzzyfx/hamzzyfx_mt5
+EnvironmentFile=/opt/hamzzyfx/.env
+ExecStart=/opt/hamzzyfx/venv/bin/python -m uvicorn vps.bridge:app --host 0.0.0.0 --port ${PORT}
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
