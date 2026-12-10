@@ -85,6 +85,12 @@ def _client_url(path: str = "") -> str:
     return _CLIENT_HOSTS[0].format(region=METAAPI_REGION, account_id=METAAPI_ACCOUNT_ID) + path
 
 
+def _market_data_url(path: str = "") -> str:
+    # historical market data lives on its own regional host
+    return _CLIENT_HOSTS[0].replace("mt-client-api-v1", "mt-market-data-client-api-v1").format(
+        region=METAAPI_REGION, account_id=METAAPI_ACCOUNT_ID) + path
+
+
 def _url_candidates(url: str) -> list[str]:
     """Alternate hosts for the same API path — MetaApi regional edges occasionally
     serve a stale Kubernetes fake certificate; retrying the alternate domain works."""
@@ -231,7 +237,7 @@ async def op_candles(payload: dict) -> list[dict]:
         raise ValueError(f"Unsupported MT5 timeframe: {payload['timeframe']}")
     count = min(max(int(payload["count"]), 50), 1000)
     start = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    rows = await _request("GET", _client_url(f"/historical-market-data/symbols/{symbol}/timeframes/{timeframe}/candles"), timeout=60) or {}
+    rows = await _request("GET", _market_data_url(f"/historical-market-data/symbols/{symbol}/timeframes/{timeframe}/candles"), timeout=60) or {}
     candles = rows if isinstance(rows, list) else rows.get("candles", [])
     return [
         {"time": _iso_to_epoch(row.get("time")), "open": float(row["open"]), "high": float(row["high"]), "low": float(row["low"]), "close": float(row["close"]), "volume": float(row.get("tickVolume", row.get("volume", 0)))}
