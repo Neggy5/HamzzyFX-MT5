@@ -561,6 +561,14 @@ async def voice_websocket(websocket: WebSocket) -> None:
         await voice.disconnect(websocket, user_id)
 
 
+@app.middleware("http")
+async def no_cache_api(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/") or request.url.path.startswith("/ws/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return response
+
+
 @app.get("/api/trades")
 async def trades(user: dict = Depends(current_user)) -> dict:
     try:
