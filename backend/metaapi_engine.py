@@ -393,7 +393,7 @@ async def op_place_order(payload: dict) -> dict:
         "magic": MAGIC,
         "comment": f"HamzzyFX-{mode[:4]}",
     })
-    if result.get("numericCode") not in (0, None):
+    if result.get("numericCode") not in (0, None) and not (result.get("positionId") or result.get("orderId")):
         raise MetaApiError(f"MetaApi rejected the order: {result.get('message', 'unknown error')}"[:300])
     return {
         "ticket": int(result.get("positionId") or result.get("orderId") or 0),

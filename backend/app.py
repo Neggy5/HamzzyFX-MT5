@@ -629,6 +629,31 @@ async def manual_mt5_order(payload: ManualOrderRequest, user: dict = Depends(cur
         raise HTTPException(502, f"MT5 order failed: {exc}") from exc
 
 
+@app.post("/api/admin/import-position")
+async def import_position(payload: ManualOrderRequest, user: dict = Depends(current_user)) -> dict:
+    """Admin: record an already-open MT5 position in the trade journal (finds it by symbol/side from the live terminal)."""
+    if user["id"] not in ADMIN_IDS:
+        raise HTTPException(403, "Admin only.")
+    async with mt5_engine.account_session(user["id"]):
+        positions = await mt5_engine.get_positions()
+    settings = await db.get_settings()
+    hit = None
+    for p in positions:
+        if str(p.get("symbol", "")).upper().startswith(payload.pair.upper()[:3]) is False:
+            continue
+        if str(p.get("type", "")).upper() == payload.side and abs(float(p.get("volume", 0)) - payload.volume) < 1e-9:
+            hit = p
+    if not hit:
+        raise HTTPException(404, "No matching open position found on the MT5 terminal.")
+    trade_id = await db.create_trade({
+        "ticket": str(hit["ticket"]), "user_id": user["id"], "mode": "REAL", "pair": payload.pair,
+        "side": payload.side, "volume": hit["volume"], "entry": hit["price_open"],
+        "stop_loss": hit.get("sl") or 0, "take_profit": hit.get("tp") or 0,
+        "meta": {"manual_mt5_order": True, "mt5_demo_terminal": True, "imported": True, "mt5_symbol": hit.get("symbol")},
+    })
+    return {"trade_id": trade_id, "ticket": hit["ticket"], "entry": hit["price_open"]}
+
+
 @app.post("/api/manual-signal")
 async def take_manual_signal(payload: ManualSignalRequest, user: dict = Depends(current_user)) -> dict:
     raise HTTPException(403, "Signal Mode requires account selection, per-account review, and final confirmation. Submit the signal in the Telegram bot chat with /execute or send BUY/SELL directly.")
