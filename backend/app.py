@@ -563,9 +563,9 @@ async def trades(user: dict = Depends(current_user)) -> dict:
     open_rows = [row for row in rows if row["status"] == "OPEN"]
     account_positions = []
     credentials = await db.get_user_broker_credentials(user["id"])
-    if credentials:
+    if credentials or mt5_engine.metaapi_enabled():
         try:
-            async with mt5_engine.credentials_session(credentials):
+            async with mt5_engine.account_session(user["id"]):
                 live = await mt5_engine.get_positions()
             allowed = {str(row["ticket"]) for row in open_rows if row["mode"] != "DEMO"}
             account_positions = [p for p in live if str(p["ticket"]) in allowed]

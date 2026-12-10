@@ -48,15 +48,19 @@ async def dashboard(user_id: int) -> dict:
             account_error = str(exc)
     else:
         account_error = "Your private workspace is activated after payment. Connect your MT5 account in Workspace Settings."
-    if account and credentials:
-        async with mt5_engine.credentials_session(credentials):
+    if account and (credentials or mt5_engine.metaapi_enabled()):
+        async with mt5_engine.account_session(user_id):
             demo = await demo_engine.update_demo_equity(user_id, settings)
     else:
         demo = await demo_engine.demo_summary(user_id)
     prop = None
     if settings["features"].get("prop_mode", True) and account:
-        async with mt5_engine.credentials_session(credentials):
-            prop = await risk_manager.get_prop_status(user_id)
+        if mt5_engine.metaapi_enabled():
+            async with mt5_engine.account_session(user_id):
+                prop = await risk_manager.get_prop_status(user_id)
+        else:
+            async with mt5_engine.credentials_session(credentials):
+                prop = await risk_manager.get_prop_status(user_id)
     trades = await db.user_trades(user_id, limit=500)
     closed = [t for t in trades if t["status"] == "CLOSED" and t["mode"] != "DEMO"]
     wins = sum(1 for t in closed if float(t["pnl"]) > 0)
