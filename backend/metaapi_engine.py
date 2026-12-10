@@ -433,11 +433,8 @@ async def op_close_position(payload: dict) -> dict:
     # MetaApi's /trade expects a market order against the position, not POSITION_CLOSE
     result = await _request("POST", _client_url("/trade"), json_body={
         "actionType": "ORDER_TYPE_BUY" if pos_type == "POSITION_TYPE_SELL" or pos_type == "SELL" else "ORDER_TYPE_SELL",
-        "positionId": int(ticket) if str(ticket).isdigit() else ticket,
-        **({"symbol": symbol} if symbol else {}),
+        "positionId": str(ticket),
         "volume": float(payload["volume"]) if partial else float(position.get("volume") or 0.01),
-        "magic": MAGIC,
-        "comment": "HamzzyFX-close",
     })
     if result.get("numericCode") not in (0, None):
         raise MetaApiError(f"MetaApi close request failed: {result.get('message', 'unknown error')}"[:300])
