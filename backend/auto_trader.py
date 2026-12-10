@@ -112,6 +112,49 @@ async def _ask_ai(candles: list[dict], quote: dict, pair: str) -> dict | None:
     raise RuntimeError(f"AI request failed after retries: {last_error}")
 
 
+async def _yahoo_symbol(pair: str) -> str:
+    mapping = {"XAUUSD": "GC=F", "XAGUSD": "SI=F", "BTCUSD": "BTC-USD", "ETHUSD": "ETH-USD",
+               "US30": "^DJI", "NAS100": "^NDX", "SPX500": "^GSPC", "UK100": "^FTSE", "GER40": "^GDAXI",
+               "USOIL": "CL=F", "UKOIL": "BZ=F"}
+    return mapping.get(pair.upper(), pair.upper() + "=X")
+
+
+async def _yahoo_candles(pair: str, count: int = CANDLES) -> list[dict]:
+    """Free 15m OHLC candles from Yahoo Finance (no key) — MetaApi's market-data feed can lag days."""
+    symbol = await _yahoo_symbol(pair)
+    async with httpx.AsyncClient(timeout=30, headers={"User-Agent": "Mozilla/5.0"}) as client:
+        response = await client.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}", params={"interval": "15m", "range": "5d"})
+        response.raise_for_status()
+        result = response.json()["chart"]["result"]
+        if not result:
+            raise RuntimeError(f"no Yahoo data for {symbol}")
+        stamps = result[0].get("timestamp") or []
+        quote = (result[0].get("indicators", {}).get("quote") or [{}])[0]
+        rows = []
+        for i, ts in enumerate(stamps):
+            try:
+                if quote["close"][i] is None:
+                    continue
+                rows.append({"time": int(ts), "open": float(quote["open"][i]), "high": float(quote["high"][i]), "low": float(quote["low"][i]), "close": float(quote["close"][i]), "volume": float(quote.get("volume", [0] * len(stamps))[i] or 0)})
+            except (TypeError, KeyError, IndexError, ValueError):
+                continue
+        return rows[-count:]
+
+
+async def _fresh_candles(pair: str, settings: dict) -> list[dict]:
+    """MetaApi candles if fresh, else Yahoo; raise if both stale."""
+    try:
+        candles = await mt5_engine.get_candles(pair, TIMEFRAME, CANDLES, settings)
+        if candles and (time.time() - candles[0]["time"]) / 60 <= 180:
+            return candles
+    except (RuntimeError, ValueError):
+        pass
+    candles = await _yahoo_candles(pair)
+    if candles and (time.time() - candles[0]["time"]) / 60 <= 180:
+        return candles
+    raise RuntimeError("no fresh candle feed (MT5 and Yahoo both stale/unavailable)")
+
+
 async def run_cycle(context=None) -> dict:
     """One scan-and-trade pass. Safe to call from the scheduler or the admin endpoint."""
     settings = await db.get_settings()
@@ -137,12 +180,11 @@ async def run_cycle(context=None) -> dict:
             if now - float(last) < COOLDOWN_MINUTES * 60:
                 decisions.append({"pair": pair, "side": "SKIP", "reason": "cooldown"})
                 continue
-            candles = await mt5_engine.get_candles(pair, TIMEFRAME, CANDLES, settings)
-            if candles:
-                age_min = (time.time() - candles[0]["time"]) / 60
-                if age_min > 180:
-                    decisions.append({"pair": pair, "side": "SKIP", "reason": f"candle feed stale (newest candle {age_min/60:.1f}h old)"})
-                    continue
+            try:
+                candles = await _fresh_candles(pair, settings)
+            except RuntimeError as exc:
+                decisions.append({"pair": pair, "side": "SKIP", "reason": str(exc)[:160]})
+                continue
             quote = await mt5_engine.get_quote(pair, settings)
             decision = await _ask_ai(candles, quote, pair)
             if decision is None:
