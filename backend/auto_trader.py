@@ -94,11 +94,22 @@ async def _ask_ai(candles: list[dict], quote: dict, pair: str) -> dict | None:
         "max_tokens": 300,
     }
     url = ai["base_url"].rstrip("/") + "/chat/completions"
-    async with httpx.AsyncClient(verify=False, timeout=90) as client:
-        response = await client.post(url, headers={"Authorization": f"Bearer {ai['api_key']}"}, json=body)
-        response.raise_for_status()
-        payload = response.json()
-    return _parse_decision(payload["choices"][0]["message"]["content"])
+    last_error: Exception | None = None
+    for attempt in range(3):
+        if attempt:
+            await asyncio.sleep(4 * attempt)
+        try:
+            async with httpx.AsyncClient(verify=False, timeout=90) as client:
+                response = await client.post(url, headers={"Authorization": f"Bearer {ai['api_key']}"}, json=body)
+                response.raise_for_status()
+                payload = response.json()
+            decision = _parse_decision(payload["choices"][0]["message"]["content"])
+            if decision:
+                return decision
+            last_error = RuntimeError(f"unparseable AI answer: {payload['choices'][0]['message']['content'][:120]}")
+        except (httpx.HTTPError, KeyError, IndexError, json.JSONDecodeError) as exc:
+            last_error = exc
+    raise RuntimeError(f"AI request failed after retries: {last_error}")
 
 
 async def run_cycle(context=None) -> dict:
