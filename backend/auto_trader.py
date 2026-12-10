@@ -138,6 +138,11 @@ async def run_cycle(context=None) -> dict:
                 decisions.append({"pair": pair, "side": "SKIP", "reason": "cooldown"})
                 continue
             candles = await mt5_engine.get_candles(pair, TIMEFRAME, CANDLES, settings)
+            if candles:
+                age_min = (time.time() - candles[0]["time"]) / 60
+                if age_min > 180:
+                    decisions.append({"pair": pair, "side": "SKIP", "reason": f"candle feed stale (newest candle {age_min/60:.1f}h old)"})
+                    continue
             quote = await mt5_engine.get_quote(pair, settings)
             decision = await _ask_ai(candles, quote, pair)
             if decision is None:

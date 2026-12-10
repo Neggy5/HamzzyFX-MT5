@@ -238,13 +238,25 @@ async def op_candles(payload: dict) -> list[dict]:
     if timeframe is None:
         raise ValueError(f"Unsupported MT5 timeframe: {payload['timeframe']}")
     count = min(max(int(payload["count"]), 50), 1000)
+
+    def _as_candles(rows: Any) -> list[dict]:
+        rows = rows if isinstance(rows, list) else rows.get("candles", []) if isinstance(rows, dict) else []
+        return [
+            {"time": _iso_to_epoch(row.get("time")), "open": float(row["open"]), "high": float(row["high"]), "low": float(row["low"]), "close": float(row["close"]), "volume": float(row.get("tickVolume", row.get("volume", 0)))}
+            for row in rows[:count]
+        ]
+
+    # current-candles comes from the live streaming terminal (fresh); historical-market-data
+    # can lag behind by days when the market-data subscription is stale.
+    try:
+        live = _as_candles(await _request("GET", _client_url(f"/symbols/{symbol}/current-candles/{timeframe}?limit={min(count, 500)}"), timeout=30))
+        if live:
+            return live
+    except (MetaApiError, ValueError, TypeError, KeyError):
+        pass
     start = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     rows = await _request("GET", _market_data_url(f"/historical-market-data/symbols/{symbol}/timeframes/{timeframe}/candles"), timeout=60) or {}
-    candles = rows if isinstance(rows, list) else rows.get("candles", [])
-    return [
-        {"time": _iso_to_epoch(row.get("time")), "open": float(row["open"]), "high": float(row["high"]), "low": float(row["low"]), "close": float(row["close"]), "volume": float(row.get("tickVolume", row.get("volume", 0)))}
-        for row in candles[:count]
-    ]
+    return _as_candles(rows)
 
 
 async def op_quote(payload: dict) -> dict:
