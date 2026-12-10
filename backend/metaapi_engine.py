@@ -428,11 +428,14 @@ async def op_close_position(payload: dict) -> dict:
     rows = await _request("GET", _client_url(f"/positions/{ticket}"))
     position = rows if isinstance(rows, dict) else {}
     symbol = str(position.get("symbol") or "")
+    pos_type = str(position.get("type") or "").upper()
+    partial = payload.get("volume") is not None
+    # MetaApi's /trade expects a market order against the position, not POSITION_CLOSE
     result = await _request("POST", _client_url("/trade"), json_body={
-        "actionType": "POSITION_PARTIAL_CLOSE" if payload.get("volume") is not None else "POSITION_CLOSE",
+        "actionType": "ORDER_TYPE_BUY" if pos_type == "POSITION_TYPE_SELL" or pos_type == "SELL" else "ORDER_TYPE_SELL",
         "positionId": ticket,
         **({"symbol": symbol} if symbol else {}),
-        **({"volume": float(payload["volume"])} if payload.get("volume") is not None else {}),
+        **({"volume": float(payload["volume"])} if partial else {}),
         "magic": MAGIC,
         "comment": "HamzzyFX-close",
     })
