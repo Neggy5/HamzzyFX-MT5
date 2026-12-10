@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from telegram import LabeledPrice
 
-from . import admin, ai_engine, analysis_engine, backtest_engine, db, demo_engine, journal_engine, metaapi_engine, mt5_engine, news_engine, payment_engine, prop_rules as prop_rule_engine, prop_watchdog, risk_manager, signals, subscriptions, trade_engine, tracker_engine, strategy_engine, voice
+from . import admin, ai_engine, analysis_engine, auto_trader, backtest_engine, db, demo_engine, journal_engine, metaapi_engine, mt5_engine, news_engine, payment_engine, prop_rules as prop_rule_engine, prop_watchdog, risk_manager, signals, subscriptions, trade_engine, tracker_engine, strategy_engine, voice
 from .config import ADMIN_IDS, DB_PATH, DEFAULT_SETTINGS, MINI_APP_URL, REDIS_URL, ROOT, TRADING_MODE, TRADING_ROLE, VPS_URL, WORKER_API_KEY, WORKER_QUEUE_ENABLED
 from .security import decrypt_secret, encrypt_secret, is_admin, verify_telegram_init_data
 
@@ -1203,6 +1203,26 @@ async def activate_ai_provider(provider_id: str, user: dict = Depends(admin_user
         return result
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/admin/auto-trade")
+async def get_auto_trade(user: dict = Depends(admin_user)) -> dict:
+    return await auto_trader.get_config()
+
+
+@app.post("/api/admin/auto-trade")
+async def set_auto_trade(payload: dict, user: dict = Depends(admin_user)) -> dict:
+    result = await auto_trader.set_config(payload)
+    await db.audit(user["id"], "ai_auto_trade_config", {"enabled": result["enabled"]})
+    return result
+
+
+@app.post("/api/admin/auto-trade/run")
+async def run_auto_trade(user: dict = Depends(admin_user)) -> dict:
+    try:
+        return await auto_trader.run_cycle()
+    except Exception as exc:
+        raise HTTPException(502, str(exc)[:300])
 
 
 @app.get("/api/admin/users")
