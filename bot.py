@@ -1522,6 +1522,7 @@ async def post_init(application: Application) -> None:
         app_tz = ZoneInfo(TIMEZONE)
         application.job_queue.run_daily(daily_news, time=local_time(hour=7, minute=0, tzinfo=app_tz), name="daily-news")
         application.job_queue.run_repeating(weekly_reports, interval=60, first=5, name="weekly-user-reports")
+        application.job_queue.run_daily(ai_daily_report_job, time=local_time(hour=20, minute=0, tzinfo=app_tz), name="ai-daily-report")
         application.job_queue.run_daily(trial_reminders, time=local_time(hour=9, minute=0, tzinfo=app_tz), name="trial-reminders")
 
 
@@ -1532,11 +1533,32 @@ async def ai_auto_cycle_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if not leader:
             return
         try:
+            paused = await db.get_setting("ai_auto_paused_until", "")
+            if paused:
+                try:
+                    if datetime.fromisoformat(paused) > datetime.now(timezone.utc):
+                        return
+                except ValueError:
+                    pass
+            managed = await auto_trader.manage_ai_trades()
+            if managed.get("closed"):
+                log.info("AI auto-manage closed: %s", json.dumps(managed["closed"])[:300])
             state = await auto_trader.run_cycle(context)
             if state.get("executed"):
                 log.info("AI auto-demo opened trade: %s", json.dumps(state["executed"])[:300])
         except Exception as exc:
             log.warning("AI auto-demo cycle failed: %s", safe_error(exc))
+
+
+async def ai_daily_report_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Daily AI performance report to all admins at 20:00 app time."""
+    from backend import auto_trader
+    try:
+        report = await auto_trader.daily_report()
+        for admin_id in ADMIN_IDS:
+            await telegram_notify.notify_user(admin_id, report)
+    except Exception as exc:
+        log.warning("AI daily report failed: %s", safe_error(exc))
 
 
 async def ai_auto_tick_job(context: ContextTypes.DEFAULT_TYPE) -> None:

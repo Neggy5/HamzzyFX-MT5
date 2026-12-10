@@ -13,12 +13,15 @@ import json
 import logging
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import aiosqlite
 import httpx
 
-from . import db, demo_engine, mt5_engine, telegram_notify
+import aiosqlite
+import contextlib
+
+from . import copy_trader, db, demo_engine, mt5_engine, telegram_notify
 from .ai_engine import settings_for_ai
 from .config import ADMIN_IDS, DB_PATH
 
@@ -192,7 +195,6 @@ async def run_cycle(context=None) -> dict:
     confidence_min = float(config.get("confidence_min", 80))
     max_open = int(config.get("max_open", 3))
     volume = float(config.get("volume", 0.01))
-
     open_rows = await db.open_trades(user_id, "DEMO")
     try:
         await _record_quote_candles(pairs, settings)
@@ -235,6 +237,9 @@ async def run_cycle(context=None) -> dict:
             await db.set_setting(f"ai_auto_last:{pair}", now)
             if decision["side"] == "WAIT" or decision["confidence"] < confidence_min:
                 continue
+            trade_volume = volume
+            if decision["confidence"] >= float(config.get("high_confidence_threshold", 90)):
+                trade_volume = min(volume * float(config.get("high_confidence_multiplier", 2)), 1.0)
             if len(open_auto) + (1 if executed else 0) >= max_open:
                 decisions.append({"pair": pair, "side": "SKIP", "reason": f"max open AI demo trades ({max_open}) reached"})
                 break
@@ -256,8 +261,12 @@ async def run_cycle(context=None) -> dict:
                 "timeframe": "AI-AUTO",
                 "details": {"ai_auto": True, "reason": decision["reason"], "confidence": decision["confidence"]},
             }
-            result = await demo_engine.open_demo_trade(user_id, signal, settings, lot_override=volume)
+            result = await demo_engine.open_demo_trade(user_id, signal, settings, lot_override=trade_volume)
             executed = {"pair": pair, "side": decision["side"], **result, "reason": decision["reason"], "confidence": decision["confidence"]}
+            try:
+                await copy_trader.mirror_trade({"pair": pair, "side": decision["side"], "volume": trade_volume, "entry": result.get("entry"), "stop_loss": signal["stop_loss"], "take_profit": signal["take_profit"], "source_label": "AI Auto"})
+            except (RuntimeError, ValueError) as exc:
+                log.warning("copy-trade mirror failed: %s", exc)
             async with _db_write() as conn:
                 await conn.execute("UPDATE trades SET meta=? WHERE id=?", (json.dumps({"risk_cash": result.get("risk_cash"), "ai_auto": True, "reason": decision["reason"], "confidence": decision["confidence"]}), result["trade_id"]))
                 await conn.commit()
@@ -286,6 +295,11 @@ async def get_config() -> dict:
         "confidence_min": float(config.get("confidence_min", 80)),
         "max_open": int(config.get("max_open", 3)),
         "volume": float(config.get("volume", 0.01)),
+        "high_confidence_threshold": float(config.get("high_confidence_threshold", 90)),
+        "high_confidence_multiplier": float(config.get("high_confidence_multiplier", 2)),
+        "profit_lock_pct": float(config.get("profit_lock_pct", 1.0)),
+        "max_loss_pct": float(config.get("max_loss_pct", 1.0)),
+        "max_daily_loss_pct": float(config.get("max_daily_loss_pct", 3.0)),
         "ai_ready": bool(ai.get("api_key")) and bool(ai.get("enabled")),
         "ai_model": ai.get("model"),
         "ai_base_url": ai.get("base_url"),
@@ -305,5 +319,139 @@ async def set_config(payload: dict) -> dict:
         config["max_open"] = max(1, min(10, int(payload["max_open"])))
     if "volume" in payload:
         config["volume"] = max(0.01, min(1.0, float(payload["volume"])))
+    if "high_confidence_threshold" in payload:
+        config["high_confidence_threshold"] = max(0.0, min(100.0, float(payload["high_confidence_threshold"])))
+    if "high_confidence_multiplier" in payload:
+        config["high_confidence_multiplier"] = max(1.0, min(5.0, float(payload["high_confidence_multiplier"])))
+    if "profit_lock_pct" in payload:
+        config["profit_lock_pct"] = max(0.0, min(50.0, float(payload["profit_lock_pct"])))
+    if "max_loss_pct" in payload:
+        config["max_loss_pct"] = max(0.0, min(50.0, float(payload["max_loss_pct"])))
+    if "max_daily_loss_pct" in payload:
+        config["max_daily_loss_pct"] = max(0.0, min(50.0, float(payload["max_daily_loss_pct"])))
     await db.set_setting("ai_auto_trade", config)
     return await get_config()
+
+
+async def _ai_open_trades(user_id: int) -> list[dict]:
+    rows = await db.open_trades(user_id, "DEMO")
+    out = []
+    for row in rows:
+        meta = row.get("meta")
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except (json.JSONDecodeError, TypeError):
+                meta = {}
+        if isinstance(meta, dict) and meta.get("ai_auto"):
+            out.append(row)
+    return out
+
+
+async def manage_ai_trades(context=None) -> dict:
+    """Auto close rules: per-trade profit-lock / max-loss (% of demo balance) and a daily AI loss cap."""
+    settings = await db.get_settings()
+    config = await db.get_setting("ai_auto_trade", {})
+    if not config.get("enabled"):
+        return {"skipped": "disabled"}
+    user_id = int(config.get("user_id") or next(iter(ADMIN_IDS)))
+    summary = await demo_engine.demo_summary(user_id)
+    balance = float(summary.get("balance") or 0)
+    if balance <= 0:
+        return {"skipped": "no demo balance"}
+    profit_lock_pct = float(config.get("profit_lock_pct", 1.0))
+    max_loss_pct = float(config.get("max_loss_pct", 1.0))
+    daily_cap_pct = float(config.get("max_daily_loss_pct", 3.0))
+    closed = []
+    day_start = datetime.now(timezone.utc).strftime("%Y-%m-%d 00:00:00")
+    open_ai = await _ai_open_trades(user_id)
+    floating = 0.0
+    live_pnl = {}
+    for trade in open_ai:
+        try:
+            quote = await mt5_engine.get_quote(trade["pair"], settings)
+            close_price = quote["bid"] if trade["side"] == "BUY" else quote["ask"]
+            pnl = await mt5_engine.calc_profit(trade["side"], trade["pair"], float(trade["volume"]), float(trade["entry"]), close_price, settings)
+            live_pnl[trade["id"]] = pnl
+            floating += pnl
+        except (RuntimeError, ValueError):
+            continue
+    async with _db_write() as conn:
+        cur = await conn.execute("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE user_id=? AND mode='DEMO' AND status='CLOSED' AND closed_at>=? AND json_extract(meta,'$.ai_auto')=1", (user_id, day_start))
+        daily_closed = float((await cur.fetchone())[0])
+    if daily_closed + floating <= -balance * daily_cap_pct / 100 and open_ai:
+        for trade in open_ai:
+            try:
+                result = await demo_engine.close_demo_trade(trade, settings)
+                closed.append({"trade_id": trade["id"], "pair": trade["pair"], "pnl": result["pnl"], "reason": "daily loss cap"})
+                await telegram_notify.notify_trade_closed(user_id, trade, result["pnl"])
+            except (RuntimeError, ValueError):
+                continue
+        await db.set_setting("ai_auto_paused_until", (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat())
+        await telegram_notify.notify_user(user_id, "🛑 AI Auto: daily loss cap reached — all AI demo trades closed and scanning paused for 12 hours.")
+    else:
+        for trade in open_ai:
+            pnl = live_pnl.get(trade["id"])
+            if pnl is None:
+                continue
+            reason = None
+            if profit_lock_pct and pnl >= balance * profit_lock_pct / 100:
+                reason = "profit lock"
+            elif max_loss_pct and pnl <= -balance * max_loss_pct / 100:
+                reason = "max loss"
+            if not reason:
+                continue
+            try:
+                result = await demo_engine.close_demo_trade(trade, settings)
+                closed.append({"trade_id": trade["id"], "pair": trade["pair"], "pnl": result["pnl"], "reason": reason})
+                await telegram_notify.notify_trade_closed(user_id, trade, result["pnl"])
+            except (RuntimeError, ValueError):
+                continue
+    return {"closed": closed, "floating": round(floating, 2), "daily_closed": round(daily_closed, 2)}
+
+
+async def ai_vs_manual(days: int = 7) -> dict:
+    """Weekly AI vs manual trade performance (DEMO rows carry the flag in meta)."""
+    days = max(1, min(30, days))
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d 00:00:00")
+    async with _db_write() as conn:
+        cur = await conn.execute(
+            "SELECT meta, side, pair, pnl FROM trades WHERE status='CLOSED' AND closed_at>=? AND mode='DEMO'", (since,))
+        rows = await cur.fetchall()
+    buckets = {"ai": {"count": 0, "wins": 0, "pnl": 0.0}, "manual": {"count": 0, "wins": 0, "pnl": 0.0}, "other": {"count": 0, "wins": 0, "pnl": 0.0}}
+    for meta, side, pair, pnl in rows:
+        try:
+            meta_d = json.loads(meta) if isinstance(meta, str) else (meta or {})
+        except json.JSONDecodeError:
+            meta_d = {}
+        bucket = "ai" if meta_d.get("ai_auto") else ("manual" if meta_d.get("manual_signal") else "other")
+        buckets[bucket]["count"] += 1
+        buckets[bucket]["wins"] += 1 if float(pnl or 0) > 0 else 0
+        buckets[bucket]["pnl"] += float(pnl or 0)
+    for b in buckets.values():
+        b["win_rate"] = round(100 * b["wins"] / b["count"], 1) if b["count"] else None
+        b["pnl"] = round(b["pnl"], 2)
+    return {"days": days, **buckets}
+
+
+async def daily_report(context=None) -> str:
+    """Compose the daily AI performance report (sent to admins by the scheduler)."""
+    settings = await db.get_settings()
+    config = await db.get_setting("ai_auto_trade", {})
+    user_id = int(config.get("user_id") or next(iter(ADMIN_IDS)))
+    day_start = datetime.now(timezone.utc).strftime("%Y-%m-%d 00:00:00")
+    async with _db_write() as conn:
+        cur = await conn.execute("SELECT COUNT(*), COALESCE(SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END),0), COALESCE(SUM(pnl),0) FROM trades WHERE user_id=? AND mode='DEMO' AND status='CLOSED' AND closed_at>=? AND json_extract(meta,'$.ai_auto')=1", (user_id, day_start))
+        c, w, pnl = await cur.fetchone()
+        cur = await conn.execute("SELECT COUNT(*) FROM trades WHERE user_id=? AND mode='DEMO' AND status='OPEN' AND json_extract(meta,'$.ai_auto')=1", (user_id,))
+        open_n = (await cur.fetchone())[0]
+    summary = await demo_engine.demo_summary(user_id)
+    lines = [
+        "📊 AI AUTO DEMO — DAILY REPORT",
+        f"Closed today: {c} · Wins: {w} · Losses: {c - w}",
+        f"Net AI P/L today: {float(pnl or 0):+.2f} USD",
+        f"Open AI trades: {open_n}",
+        f"Demo balance: {float(summary.get('balance') or 0):,.2f} · Equity: {float(summary.get('equity') or 0):,.2f}",
+        f"Status: {'ON' if config.get('enabled') else 'OFF'}",
+    ]
+    return "\n".join(lines)

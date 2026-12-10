@@ -18,9 +18,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from telegram import LabeledPrice
 
-from . import admin, ai_engine, analysis_engine, auto_trader, backtest_engine, db, demo_engine, journal_engine, metaapi_engine, mt5_engine, news_engine, payment_engine, prop_rules as prop_rule_engine, prop_watchdog, risk_manager, signals, subscriptions, trade_engine, tracker_engine, strategy_engine, voice
+from . import admin, ai_engine, analysis_engine, auto_trader, backtest_engine, copy_trader, db, demo_engine, journal_engine, metaapi_engine, mt5_engine, news_engine, payment_engine, prop_rules as prop_rule_engine, prop_watchdog, risk_manager, signals, subscriptions, trade_engine, tracker_engine, strategy_engine, voice
 from .config import ADMIN_IDS, DB_PATH, DEFAULT_SETTINGS, MINI_APP_URL, REDIS_URL, ROOT, TRADING_MODE, TRADING_ROLE, VPS_URL, WORKER_API_KEY, WORKER_QUEUE_ENABLED
-from .security import decrypt_secret, encrypt_secret, is_admin, verify_telegram_init_data
+from .security import decrypt_secret, encrypt_secret, is_admin, safe_error, verify_telegram_init_data
 
 log = logging.getLogger("hamzzyfx.api")
 app = FastAPI(title="HamzzyFX Telegram MT5 Backend", docs_url=None, redoc_url=None)
@@ -636,6 +636,11 @@ async def manual_mt5_order(payload: ManualOrderRequest, user: dict = Depends(cur
         })
         from backend import telegram_notify
         await telegram_notify.notify_trade_opened(user["id"], {"mode": "MT5DEMO", "side": result["side"], "pair": payload.pair, "volume": result["volume"], "entry": result["entry"], "stop_loss": result["sl"], "take_profit": result["tp"], "ticket": result["ticket"]})
+        if user["id"] in ADMIN_IDS:
+            try:
+                await copy_trader.mirror_trade({"pair": payload.pair, "side": payload.side, "volume": result["volume"], "entry": result["entry"], "stop_loss": result["sl"], "take_profit": result["tp"], "source_label": "Admin MT5 order"})
+            except Exception as exc:
+                log.warning("copy-trade mirror failed: %s", exc)
         return {"trade_id": trade_id, "ticket": result["ticket"], "symbol": result["symbol"], "side": result["side"], "volume": result["volume"], "entry": result["entry"], "sl": result["sl"], "tp": result["tp"]}
     except (RuntimeError, ValueError, PermissionError) as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -1223,6 +1228,170 @@ async def run_auto_trade(user: dict = Depends(admin_user)) -> dict:
         return await auto_trader.run_cycle()
     except Exception as exc:
         raise HTTPException(502, str(exc)[:300])
+
+
+@app.get("/api/admin/auto-trade/run")
+async def run_auto_trade_alias(user: dict = Depends(admin_user)) -> dict:
+    return await run_auto_trade(user)
+
+
+@app.get("/api/ai-vs-manual")
+async def ai_vs_manual_stats(user: dict = Depends(current_user)) -> dict:
+    return await auto_trader.ai_vs_manual(days=7)
+
+
+@app.get("/api/copy-trading")
+async def copy_trading_status(user: dict = Depends(current_user)) -> dict:
+    cfg = await copy_trader.get_config()
+    return {**cfg, "following": await copy_trader.is_following(user["id"])}
+
+
+@app.post("/api/copy-trading")
+async def copy_trading_follow(payload: dict, user: dict = Depends(current_user)) -> dict:
+    try:
+        result = await copy_trader.follow(user["id"], bool(payload.get("follow")))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    await db.audit(user["id"], "copy_trading_follow", {"following": result["following"]})
+    return result
+
+
+@app.get("/api/admin/copy-trading")
+async def admin_copy_trading(user: dict = Depends(admin_user)) -> dict:
+    return await copy_trader.get_config()
+
+
+@app.post("/api/admin/copy-trading")
+async def admin_copy_trading_set(payload: dict, user: dict = Depends(admin_user)) -> dict:
+    result = await copy_trader.admin_set_enabled(bool(payload.get("enabled")))
+    await db.audit(user["id"], "copy_trading_toggled", {"enabled": result["enabled"]})
+    return result
+
+
+@app.post("/api/admin/auto-trade/manage")
+async def manage_auto_trades(user: dict = Depends(admin_user)) -> dict:
+    return await auto_trader.manage_ai_trades()
+
+
+@app.post("/api/voice/trade")
+async def voice_trade(payload: dict, user: dict = Depends(current_user)) -> dict:
+    """Voice trading: 'close all', 'close eurusd', 'close losing', 'buy gold 0.02', 'status'."""
+    text = str(payload.get("text", "")).lower().strip()
+    if not text:
+        raise HTTPException(400, "Say or type a command.")
+    settings = await db.get_settings()
+    open_rows = await db.open_trades(user["id"])
+    open_rows = [r for r in open_rows if r.get("mode") == "DEMO" or str(r.get("ticket") or "").isdigit()]
+
+    def _match_pair(row: dict) -> bool:
+        return str(row.get("pair", "")).lower() in text or str(row.get("pair", "")).lower().replace("usd", "") in text
+
+    if text.startswith("status"):
+        if not open_rows:
+            return {"answer": "You have no open trades."}
+        lines = [f"{r['mode']} {r['side']} {r['pair']} · {r['volume']} lot" for r in open_rows[:10]]
+        return {"answer": "Open trades:\n" + "\n".join(lines)}
+
+    if text.startswith("close"):
+        targets = []
+        if "all" in text:
+            targets = open_rows
+        elif "losing" in text:
+            targets = [r for r in open_rows if float(r.get("live", {}).get("profit") or 0) < 0] if any(isinstance(r.get("live"), dict) for r in open_rows) else open_rows
+        elif "profit" in text or "winning" in text:
+            targets = [r for r in open_rows if float(r.get("live", {}).get("profit") or 0) > 0] if any(isinstance(r.get("live"), dict) for r in open_rows) else []
+        else:
+            targets = [r for r in open_rows if _match_pair(r)]
+        if not targets:
+            return {"answer": "No matching open trades to close."}
+        closed, failed = 0, []
+        for row in targets:
+            try:
+                await trade_engine.manage_trade(user["id"], row["id"], "close", settings)
+                closed += 1
+            except (PermissionError, ValueError, RuntimeError) as exc:
+                failed.append(f"{row.get('pair')}: {safe_error(exc)}")
+        answer = f"Closed {closed} trade(s)."
+        if failed:
+            answer += "\nFailed: " + "; ".join(failed[:3])
+        await db.audit(user["id"], "voice_close", {"closed": closed, "text": text[:80]})
+        return {"answer": answer}
+
+    if text.startswith(("buy", "sell")):
+        side = "BUY" if text.startswith("buy") else "SELL"
+        pair = None
+        for candidate in settings["pairs"]:
+            token = candidate.lower()
+            if token in text or (token.endswith("usd") and token[:-3] in text):
+                pair = candidate
+                break
+        if not pair:
+            return {"answer": "Which pair? Say the pair name, e.g. 'buy gold 0.01'."}
+        import re as _re
+        lot_match = _re.search(r"(\d+(?:\.\d+)?)\s*(?:lot|lots)?$", text)
+        volume = float(lot_match.group(1)) if lot_match else 0.01
+        volume = max(0.01, min(volume, 10.0))
+        quote = await mt5_engine.get_quote(pair, settings)
+        spec = await mt5_engine.get_symbol_spec(pair, settings)
+        point = float(spec["point"]) * (10 if int(spec["digits"]) in {3, 5} else 1)
+        entry = quote["ask"] if side == "BUY" else quote["bid"]
+        sl = entry - 20 * point if side == "BUY" else entry + 20 * point
+        tp = entry + 40 * point if side == "BUY" else entry - 40 * point
+        signal = {"id": None, "pair": pair, "side": side, "entry": round(entry, int(spec["digits"])), "stop_loss": round(sl, int(spec["digits"])), "take_profit": round(tp, int(spec["digits"])), "score": 100, "core_score": 100, "timeframe": "VOICE", "details": {"voice_trade": True}}
+        result = await demo_engine.open_demo_trade(user["id"], signal, settings, lot_override=volume)
+        await telegram_notify.notify_trade_opened(user["id"], {"trade_id": result["trade_id"], "ticket": result["ticket"], "pair": pair, "side": side, "volume": volume, "mode": "DEMO"})
+        await db.audit(user["id"], "voice_trade_open", {"pair": pair, "side": side, "volume": volume})
+        return {"answer": f"Opened DEMO {side} {pair} · {volume} lot. Track it in the Trade tab."}
+
+    return {"answer": "Try: 'buy gold 0.01', 'sell eurusd', 'close all', 'close eurusd', or 'status'."}
+
+
+@app.post("/api/hooks/tradingview")
+async def tradingview_hook(request: Request) -> dict:
+    """TradingView alert webhook → opens a DEMO trade on the admin account. Secret required."""
+    secret = (request.query_params.get("secret") or "").strip()
+    expected = await db.get_setting("tradingview_hook_secret", "")
+    if not expected or not secret or secret != expected:
+        raise HTTPException(403, "Invalid webhook secret.")
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body.")
+    pair = str(payload.get("pair", "")).upper()
+    side = str(payload.get("side", "")).upper()
+    if side not in {"BUY", "SELL"} or not pair:
+        raise HTTPException(400, "Body must include pair and side (BUY/SELL).")
+    settings = await db.get_settings()
+    if pair not in settings["pairs"]:
+        raise HTTPException(400, f"{pair} is not an enabled pair.")
+    volume = max(0.01, min(float(payload.get("volume") or 0.01), 10.0))
+    quote = await mt5_engine.get_quote(pair, settings)
+    spec = await mt5_engine.get_symbol_spec(pair, settings)
+    point = float(spec["point"]) * (10 if int(spec["digits"]) in {3, 5} else 1)
+    entry = quote["ask"] if side == "BUY" else quote["bid"]
+    sl_pips = float(payload.get("sl_pips") or 20)
+    tp_pips = float(payload.get("tp_pips") or 40)
+    sl = entry - sl_pips * point if side == "BUY" else entry + sl_pips * point
+    tp = entry + tp_pips * point if side == "BUY" else entry - tp_pips * point
+    admin_id = next(iter(ADMIN_IDS))
+    signal = {"id": None, "pair": pair, "side": side, "entry": round(entry, int(spec["digits"])), "stop_loss": round(sl, int(spec["digits"])), "take_profit": round(tp, int(spec["digits"])), "score": 100, "core_score": 100, "timeframe": "TV-WEBHOOK", "details": {"tradingview": True}}
+    result = await demo_engine.open_demo_trade(admin_id, signal, settings, lot_override=volume)
+    async with aiosqlite.connect(DB_PATH) as conn:
+        await conn.execute("UPDATE trades SET meta=? WHERE id=?", (json.dumps({"risk_cash": result.get("risk_cash"), "tradingview": True}), result["trade_id"]))
+        await conn.commit()
+    await telegram_notify.notify_trade_opened(admin_id, {"trade_id": result["trade_id"], "ticket": result["ticket"], "pair": pair, "side": side, "volume": volume, "mode": "DEMO"})
+    await copy_trader.mirror_trade({"pair": pair, "side": side, "volume": volume, "entry": signal["entry"], "stop_loss": signal["stop_loss"], "take_profit": signal["take_profit"], "source_label": "TradingView"})
+    return {"ok": True, "trade_id": result["trade_id"], "ticket": result["ticket"]}
+
+
+@app.get("/api/admin/tradingview-hook")
+async def tradingview_hook_info(user: dict = Depends(admin_user)) -> dict:
+    secret = await db.get_setting("tradingview_hook_secret", "")
+    if not secret:
+        import secrets as _secrets
+        secret = _secrets.token_urlsafe(24)
+        await db.set_setting("tradingview_hook_secret", secret)
+    return {"url": f"https://hamzzyfx-app-production.up.railway.app/api/hooks/tradingview?secret={secret}"}
 
 
 @app.get("/api/admin/users")
