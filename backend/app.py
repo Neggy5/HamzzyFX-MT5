@@ -81,6 +81,14 @@ class TradeRequest(BaseModel):
     risk_pct: float | None = Field(default=None, gt=0, le=5)
 
 
+class ManualOrderRequest(BaseModel):
+    pair: str = Field(min_length=3, max_length=24)
+    side: str = Field(pattern="^(BUY|SELL)$")
+    volume: float = Field(gt=0, le=100)
+    sl: float | None = Field(default=None, gt=0)
+    tp: float | None = Field(default=None, gt=0)
+
+
 class ManualSignalRequest(BaseModel):
     side: str = Field(pattern="^(BUY|SELL)$")
     pair: str = Field(min_length=3, max_length=24)
@@ -583,6 +591,39 @@ async def take_trade(payload: TradeRequest, user: dict = Depends(current_user)) 
         return await trade_engine.open_trade(user["id"], payload.signal_id, payload.mode, settings, payload.risk_pct)
     except (RuntimeError, ValueError, PermissionError) as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/manual-trade")
+async def manual_mt5_order(payload: ManualOrderRequest, user: dict = Depends(current_user)) -> dict:
+    """Instant BUY/SELL executed as a REAL order on the connected MT5 account (demo terminal while MetaApi account is Demo)."""
+    settings = await db.get_settings()
+    user_row = await db.get_user(user["id"])
+    premium = bool(user_row and user_row.get("plan") == "Lifetime") or bool(user_row and await trade_engine._is_premium(user["id"])) or user["id"] in ADMIN_IDS
+    if not premium:
+        raise HTTPException(403, "Manual MT5 execution requires an active Premium plan or Admin access.")
+    if await db.get_setting(f"user_status:{user['id']}", "active") != "active":
+        raise HTTPException(403, "Trading access is paused or blocked by the Admin.")
+    if not settings["features"].get("manual_trade", True):
+        raise HTTPException(403, "Manual trade execution is currently switched off by the Admin.")
+    if settings.get("execution_mode", "AUTO") == "SIGNAL":
+        raise HTTPException(403, "Signal Mode is active. Use the Telegram bot chat to submit signals.")
+    try:
+        async with mt5_engine.account_session(user["id"]):
+            spec = await mt5_engine.get_symbol_spec(payload.pair, settings)
+            if payload.volume < spec["volume_min"] or payload.volume > spec["volume_max"]:
+                raise ValueError(f"Lot must be between {spec['volume_min']} and {spec['volume_max']}.")
+            result = await mt5_engine.place_order(payload.pair, payload.side, payload.volume, payload.sl or 0, payload.tp or 0, "MT5DEMO", settings)
+        trade_id = await db.create_trade({
+            "ticket": str(result["ticket"]), "user_id": user["id"], "mode": "REAL",
+            "pair": payload.pair, "side": payload.side, "volume": result["volume"],
+            "entry": result["entry"], "stop_loss": result["sl"], "take_profit": result["tp"],
+            "meta": {"manual_mt5_order": True, "mt5_demo_terminal": True, "mt5_symbol": result["symbol"]},
+        })
+        return {"trade_id": trade_id, "ticket": result["ticket"], "symbol": result["symbol"], "side": result["side"], "volume": result["volume"], "entry": result["entry"], "sl": result["sl"], "tp": result["tp"]}
+    except (RuntimeError, ValueError, PermissionError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(502, f"MT5 order failed: {exc}") from exc
 
 
 @app.post("/api/manual-signal")
