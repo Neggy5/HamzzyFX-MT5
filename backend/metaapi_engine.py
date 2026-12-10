@@ -437,7 +437,7 @@ async def op_close_position(payload: dict) -> dict:
         "symbol": symbol,
         "volume": float(payload["volume"]) if partial else float(position.get("volume") or 0.01),
     })
-    if result.get("numericCode") not in (0, None):
+    if result.get("numericCode") not in (0, None) and not result.get("positionId") and "completed" not in str(result.get("message", "")).lower():
         raise MetaApiError(f"MetaApi close request failed: {result.get('message', 'unknown error')}"[:300])
     return {"ticket": int(ticket), "volume": float(payload["volume"]) if payload.get("volume") is not None else float(position.get("volume") or 0.0), "price": float(position.get("currentPrice") or 0.0), "retcode": int(result.get("numericCode") or 0)}
 
