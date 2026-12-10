@@ -12,6 +12,7 @@ no websocket. Symbol mapping replicates bridge/mt5_engine logic
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
