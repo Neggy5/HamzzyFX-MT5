@@ -198,7 +198,15 @@ async def run_cycle(context=None) -> dict:
         await _record_quote_candles(pairs, settings)
     except Exception as exc:
         log.warning("ai candle recorder failed: %s", exc)
-    open_auto = [t for t in open_rows if (t.get("meta") or {}).get("ai_auto")]
+    def _meta(row: dict) -> dict:
+        meta = row.get("meta")
+        if isinstance(meta, str):
+            try:
+                return json.loads(meta)
+            except (json.JSONDecodeError, TypeError):
+                return {}
+        return meta if isinstance(meta, dict) else {}
+    open_auto = [t for t in open_rows if _meta(t).get("ai_auto")]
     decisions = []
     executed = None
     now = time.time()
