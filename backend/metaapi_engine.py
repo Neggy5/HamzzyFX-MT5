@@ -437,7 +437,7 @@ async def op_close_position(payload: dict) -> dict:
     result = await _request("POST", _client_url("/trade"), json_body={
         "actionType": "ORDER_TYPE_BUY" if pos_type == "POSITION_TYPE_SELL" or pos_type == "SELL" else "ORDER_TYPE_SELL",
         "symbol": symbol,
-        "positionId": str(ticket),
+        "positionId": int(ticket) if str(ticket).isdigit() else ticket,
         "volume": float(payload["volume"]) if partial else float(position.get("volume") or 0.01),
     })
     if result.get("numericCode") not in (0, None) and not result.get("positionId") and "completed" not in str(result.get("message", "")).lower():
