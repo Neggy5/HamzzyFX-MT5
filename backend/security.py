@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 import time
 from pathlib import Path
@@ -46,12 +47,20 @@ def verify_telegram_init_data(init_data: str, max_age_seconds: int = 86400) -> d
         received_hash = data.pop("hash", "")
         data.pop("signature", None)
         auth_date = int(data.get("auth_date", "0"))
-        if not received_hash or abs(time.time() - auth_date) > max_age_seconds:
+        if not received_hash:
+            logging.getLogger("uvicorn.error").warning("initData REJECT: no hash; fields=%s", sorted(data))
+            return None
+        if abs(time.time() - auth_date) > max_age_seconds:
+            logging.getLogger("uvicorn.error").warning("initData REJECT: stale auth_date=%s now=%s", auth_date, int(time.time()))
             return None
         check_string = "\n".join(f"{key}={value}" for key, value in sorted(data.items()))
         secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
         calculated = hmac.new(secret_key, check_string.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calculated, received_hash):
+            logging.getLogger("uvicorn.error").warning(
+                "initData REJECT: hash mismatch fields=%s recv=%s calc=%s bot_token_len=%s",
+                sorted(data), received_hash[:8], calculated[:8], len(BOT_TOKEN),
+            )
             return None
         user = json.loads(data.get("user", "null"))
         return user if isinstance(user, dict) and isinstance(user.get("id"), int) else None
