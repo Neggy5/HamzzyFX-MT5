@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from telegram import LabeledPrice
 
-from . import admin, ai_engine, analysis_engine, backtest_engine, db, demo_engine, journal_engine, mt5_engine, news_engine, payment_engine, prop_rules as prop_rule_engine, prop_watchdog, risk_manager, signals, subscriptions, trade_engine, tracker_engine, strategy_engine, voice
+from . import admin, ai_engine, analysis_engine, backtest_engine, db, demo_engine, journal_engine, metaapi_engine, mt5_engine, news_engine, payment_engine, prop_rules as prop_rule_engine, prop_watchdog, risk_manager, signals, subscriptions, trade_engine, tracker_engine, strategy_engine, voice
 from .config import ADMIN_IDS, DB_PATH, DEFAULT_SETTINGS, MINI_APP_URL, REDIS_URL, ROOT, TRADING_MODE, TRADING_ROLE, VPS_URL, WORKER_API_KEY, WORKER_QUEUE_ENABLED
 from .security import decrypt_secret, encrypt_secret, is_admin, verify_telegram_init_data
 
@@ -152,7 +152,7 @@ async def accessible_pairs(user: dict, settings: dict) -> list[str]:
 
 @app.get("/health")
 async def health() -> dict:
-    return {"status": "ok", "service": "HamzzyFX MT5", "mt5_terminal_connected": await asyncio.to_thread(_mt5_connected) if TRADING_MODE == "railway_only" else None, "mt5_bridge_configured": bool(VPS_URL) if TRADING_MODE == "railway_plus_vps" and not WORKER_QUEUE_ENABLED else False, "mt5_worker_configured": bool(WORKER_QUEUE_ENABLED), "mt5_worker_online": await db.worker_is_online() if WORKER_QUEUE_ENABLED else False, "trading_mode": TRADING_MODE, "trading_role": TRADING_ROLE}
+    return {"status": "ok", "service": "HamzzyFX MT5", "mt5_terminal_connected": await asyncio.to_thread(_mt5_connected) if TRADING_MODE == "railway_only" else None, "mt5_bridge_configured": bool(VPS_URL) if TRADING_MODE == "railway_plus_vps" and not WORKER_QUEUE_ENABLED else False, "mt5_worker_configured": bool(WORKER_QUEUE_ENABLED), "mt5_worker_online": await db.worker_is_online() if WORKER_QUEUE_ENABLED else False, "metaapi": await metaapi_engine.status(), "trading_mode": TRADING_MODE, "trading_role": TRADING_ROLE}
 
 
 @app.post("/telegram/webhook")

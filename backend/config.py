@@ -41,6 +41,9 @@ WORKER_API_KEY = os.getenv("WORKER_API_KEY", "").strip()
 WORKER_QUEUE_ENABLED = os.getenv("WORKER_QUEUE_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 WORKER_API_URL = os.getenv("WORKER_API_URL", "").strip().rstrip("/")
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
+METAAPI_TOKEN = os.getenv("METAAPI_TOKEN", "").strip()
+METAAPI_ACCOUNT_ID = os.getenv("METAAPI_ACCOUNT_ID", "").strip()
+METAAPI_REGION = os.getenv("METAAPI_REGION", "new-york").strip()
 if TRADING_MODE not in {"railway_only", "railway_plus_vps"}:
     raise RuntimeError("TRADING_MODE must be railway_only or railway_plus_vps.")
 MT5_TERMINAL_PATH = os.getenv("MT5_TERMINAL_PATH", "").strip()

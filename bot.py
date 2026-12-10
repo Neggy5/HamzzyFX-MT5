@@ -1603,28 +1603,36 @@ async def main() -> None:
             log.warning("MT5 is not connected at startup: %s", safe_error(exc))
     elif WORKER_QUEUE_ENABLED:
         log.info("MT5 Worker queue enabled; waiting for the outbound Windows account Worker.")
-    application = build_application()
-    api_app.state.telegram_application = application
+    application = None
+    if not BOT_TOKEN:
+        log.error("BOT_TOKEN is missing — Telegram is DISABLED. The web/Mini App server still runs; set BOT_TOKEN to enable the bot.")
+    else:
+        application = build_application()
+        api_app.state.telegram_application = application
     config = uvicorn.Config(api_app, host="0.0.0.0", port=int(__import__("os").getenv("PORT", "8000")), log_level="warning")
     server = uvicorn.Server(config)
-    async with application:
-        await post_init(application)
-        await application.start()
-        if WEBHOOK_URL:
-            import hashlib
-            webhook_secret = hashlib.sha256((BOT_TOKEN + ":telegram-webhook").encode()).hexdigest()[:48]
-            await application.bot.set_webhook(f"{WEBHOOK_URL}/telegram/webhook", secret_token=webhook_secret, allowed_updates=Update.ALL_TYPES)
-        elif TRADING_ROLE != "worker":
-            if application.updater is None:
-                raise RuntimeError("Telegram updater is not available.")
-            await application.updater.start_polling(allowed_updates=Update.ALL_TYPES)
-        try:
+    try:
+        if application is not None:
+            async with application:
+                await post_init(application)
+                await application.start()
+                if WEBHOOK_URL:
+                    import hashlib
+                    webhook_secret = hashlib.sha256((BOT_TOKEN + ":telegram-webhook").encode()).hexdigest()[:48]
+                    await application.bot.set_webhook(f"{WEBHOOK_URL}/telegram/webhook", secret_token=webhook_secret, allowed_updates=Update.ALL_TYPES)
+                elif TRADING_ROLE != "worker":
+                    if application.updater is None:
+                        raise RuntimeError("Telegram updater is not available.")
+                    await application.updater.start_polling(allowed_updates=Update.ALL_TYPES)
             await server.serve()
-        finally:
+        else:
+            await server.serve()
+    finally:
+        if application is not None:
             if application.updater and application.updater.running:
                 await application.updater.stop()
             await application.stop()
-            await mt5_engine.shutdown()
+        await mt5_engine.shutdown()
 
 
 if __name__ == "__main__":

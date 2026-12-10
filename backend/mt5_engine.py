@@ -61,6 +61,12 @@ def _remote_enabled() -> bool:
 
 
 async def _remote_request(operation: str, payload: dict | None = None) -> Any:
+    from . import metaapi_engine
+    if metaapi_engine.is_configured():
+        try:
+            return await metaapi_engine.route(operation, payload or {})
+        except metaapi_engine.MetaApiNotConfigured:
+            pass  # fall through to the worker/VPS bridge paths
     if WORKER_QUEUE_ENABLED:
         from . import db
         credentials = _account_credentials.get() or _read_connection_credentials()
