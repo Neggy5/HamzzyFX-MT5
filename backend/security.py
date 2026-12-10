@@ -45,7 +45,7 @@ def verify_telegram_init_data(init_data: str, max_age_seconds: int = 86400) -> d
         pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
         data = dict(pairs)
         received_hash = data.pop("hash", "")
-        data.pop("signature", None)
+        # 2025+ Telegram clients sign the data-check-string INCLUDING the Ed25519 `signature` field
         auth_date = int(data.get("auth_date", "0"))
         if not received_hash:
             logging.getLogger("uvicorn.error").warning("initData REJECT: no hash; fields=%s", sorted(data))
@@ -56,10 +56,12 @@ def verify_telegram_init_data(init_data: str, max_age_seconds: int = 86400) -> d
         check_string = "\n".join(f"{key}={value}" for key, value in sorted(data.items()))
         secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
         calculated = hmac.new(secret_key, check_string.encode(), hashlib.sha256).hexdigest()
+        # backward compatibility: older Telegram clients excluded `signature` from the check string
         if not hmac.compare_digest(calculated, received_hash):
-            logging.getLogger("uvicorn.error").warning(
-                "initData RAW: %s", init_data[:2000],
-            )
+            legacy = {k: v for k, v in data.items() if k != "signature"}
+            legacy_cs = "\n".join(f"{key}={value}" for key, value in sorted(legacy.items()))
+            calculated = hmac.new(secret_key, legacy_cs.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calculated, received_hash):
             logging.getLogger("uvicorn.error").warning(
                 "initData REJECT: hash mismatch fields=%s recv=%s calc=%s bot_token_len=%s",
                 sorted(data), received_hash[:8], calculated[:8], len(BOT_TOKEN),
