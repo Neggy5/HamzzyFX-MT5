@@ -643,6 +643,17 @@ async def manual_mt5_order(payload: ManualOrderRequest, user: dict = Depends(cur
         raise HTTPException(502, f"MT5 order failed: {exc}") from exc
 
 
+@app.post("/api/admin/metaapi-trade-debug")
+async def metaapi_trade_debug(payload: dict, user: dict = Depends(current_user)) -> dict:
+    """TEMP admin debug: send an arbitrary MetaApi /trade body to find the working close contract."""
+    if user["id"] not in ADMIN_IDS:
+        raise HTTPException(403, "Admin only.")
+    async with mt5_engine.account_session(user["id"]):
+        result = await mt5_engine._request("POST", mt5_engine._client_url("/trade"), json_body=payload)
+        positions = await mt5_engine.get_positions()
+    return {"result": result, "positions": [(p.get("id"), p.get("type"), p.get("symbol"), p.get("volume")) for p in positions]}
+
+
 @app.post("/api/admin/import-position")
 async def import_position(payload: ManualOrderRequest, user: dict = Depends(current_user)) -> dict:
     """Admin: record an already-open MT5 position in the trade journal (finds it by symbol/side from the live terminal)."""
