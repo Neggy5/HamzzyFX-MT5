@@ -58,6 +58,9 @@ def verify_telegram_init_data(init_data: str, max_age_seconds: int = 86400) -> d
         calculated = hmac.new(secret_key, check_string.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(calculated, received_hash):
             logging.getLogger("uvicorn.error").warning(
+                "initData RAW: %s", init_data[:2000],
+            )
+            logging.getLogger("uvicorn.error").warning(
                 "initData REJECT: hash mismatch fields=%s recv=%s calc=%s bot_token_len=%s",
                 sorted(data), received_hash[:8], calculated[:8], len(BOT_TOKEN),
             )
