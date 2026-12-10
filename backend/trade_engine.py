@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 
 from . import db, demo_engine, mt5_engine, news_engine, risk_manager
+from . import telegram_notify
 from .config import ADMIN_IDS, DB_PATH, TIMEZONE
 
 
@@ -238,6 +239,10 @@ async def _manage_trade_scoped(user_id: int, trade_id: int, action: str, setting
         else:
             await conn.execute("UPDATE trades SET volume=volume-?,pnl=pnl+? WHERE id=?", (result["volume"], realized, trade_id))
         await conn.commit()
+    if action == "close":
+        await telegram_notify.notify_trade_closed(user_id, trade, realized + float(trade.get("pnl") or 0))
+    else:
+        await telegram_notify.notify_user(user_id, f"ℹ️ Partial close: {result['volume']} lot of {trade['side']} {trade['pair']} closed · realized {realized:+.2f} USD · {trade['volume'] - result['volume']} lot still open.")
     return {**result, "realized_pnl": realized, "trade_id": trade_id}
 
 
@@ -265,20 +270,31 @@ async def _sync_user_trades_scoped(user_id: int) -> None:
             if exits:
                 pnl = sum(d["profit"] + d["commission"] + d["swap"] for d in exits)
                 await conn.execute("UPDATE trades SET status='CLOSED',pnl=?,closed_at=CURRENT_TIMESTAMP WHERE id=?", (pnl, trade["id"]))
+                await telegram_notify.notify_trade_closed(user_id, trade, pnl)
         await conn.commit()
 
 
 async def open_trade(user_id: int, signal_id: int, mode: str, settings: dict, risk_pct: float | None = None, is_auto: bool = False, expected_entry: float | None = None, lot_override: float | None = None, news_override: bool = False, real_daily_unlock: bool = False) -> dict:
     if mode == "DEMO":
-        return await _open_trade_scoped(user_id, signal_id, mode, settings, risk_pct, is_auto, expected_entry, lot_override, news_override, real_daily_unlock)
-    async with mt5_engine.account_session(user_id):
-        return await _open_trade_scoped(user_id, signal_id, mode, settings, risk_pct, is_auto, expected_entry, lot_override, news_override, real_daily_unlock)
+        result = await _open_trade_scoped(user_id, signal_id, mode, settings, risk_pct, is_auto, expected_entry, lot_override, news_override, real_daily_unlock)
+    else:
+        async with mt5_engine.account_session(user_id):
+            result = await _open_trade_scoped(user_id, signal_id, mode, settings, risk_pct, is_auto, expected_entry, lot_override, news_override, real_daily_unlock)
+    try:
+        signal = await db.get_signal(signal_id) or {}
+        await telegram_notify.notify_trade_opened(user_id, {**result, "side": result.get("side") or signal.get("side"), "pair": result.get("pair") or signal.get("pair"), "mode": mode})
+    except Exception:
+        pass
+    return result
 
 
 async def manage_trade(user_id: int, trade_id: int, action: str, settings: dict) -> dict:
     trade = await _get_owned_trade(user_id, trade_id)
     if trade["mode"] == "DEMO":
-        return await _manage_trade_scoped(user_id, trade_id, action, settings)
+        result = await _manage_trade_scoped(user_id, trade_id, action, settings)
+        if action == "close":
+            await telegram_notify.notify_trade_closed(user_id, trade, float(trade.get("pnl") or 0) + float(result.get("pnl") or 0) + float(result.get("realized_pnl") or 0))
+        return result
     async with mt5_engine.account_session(user_id):
         return await _manage_trade_scoped(user_id, trade_id, action, settings)
 

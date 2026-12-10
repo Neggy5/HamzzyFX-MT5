@@ -1609,6 +1609,8 @@ async def main() -> None:
     else:
         application = build_application()
         api_app.state.telegram_application = application
+        from backend import telegram_notify
+        telegram_notify.set_application(application)
     config = uvicorn.Config(api_app, host="0.0.0.0", port=int(__import__("os").getenv("PORT", "8000")), log_level="warning")
     server = uvicorn.Server(config)
     try:

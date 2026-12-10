@@ -626,6 +626,8 @@ async def manual_mt5_order(payload: ManualOrderRequest, user: dict = Depends(cur
             "entry": result["entry"], "stop_loss": result["sl"], "take_profit": result["tp"],
             "meta": {"manual_mt5_order": True, "mt5_demo_terminal": True, "mt5_symbol": result["symbol"]},
         })
+        from backend import telegram_notify
+        await telegram_notify.notify_trade_opened(user["id"], {"mode": "MT5DEMO", "side": result["side"], "pair": payload.pair, "volume": result["volume"], "entry": result["entry"], "stop_loss": result["sl"], "take_profit": result["tp"], "ticket": result["ticket"]})
         return {"trade_id": trade_id, "ticket": result["ticket"], "symbol": result["symbol"], "side": result["side"], "volume": result["volume"], "entry": result["entry"], "sl": result["sl"], "tp": result["tp"]}
     except (RuntimeError, ValueError, PermissionError) as exc:
         raise HTTPException(400, str(exc)) from exc
