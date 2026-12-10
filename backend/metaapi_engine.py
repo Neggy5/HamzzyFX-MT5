@@ -437,14 +437,16 @@ async def op_close_position(payload: dict) -> dict:
     result = await _request("POST", _client_url("/trade"), json_body={
         "actionType": "ORDER_TYPE_BUY" if pos_type == "POSITION_TYPE_SELL" or pos_type == "SELL" else "ORDER_TYPE_SELL",
         "symbol": symbol,
-        "positionId": int(ticket) if str(ticket).isdigit() else ticket,
         "volume": float(payload["volume"]) if partial else float(position.get("volume") or 0.01),
     })
     if result.get("numericCode") not in (0, None) and not result.get("positionId") and "completed" not in str(result.get("message", "")).lower():
         raise MetaApiError(f"MetaApi close request failed: {result.get('message', 'unknown error')}"[:300])
-    # verify the position actually disappeared before reporting success (ambiguous responses only)
+    # MetaApi executes close orders asynchronously — the position can linger for up to
+    # a couple of minutes after "Request completed". Poll briefly, then report "closing"
+    # instead of failing; the deal-sync marks the journal row CLOSED once it fills.
+    still_open = False
     if result.get("numericCode") not in (0, None):
-        for _ in range(5):
+        for _ in range(10):
             await asyncio.sleep(1)
             try:
                 rows = await _request("GET", _client_url(f"/positions/{ticket}"))
@@ -457,9 +459,8 @@ async def op_close_position(payload: dict) -> dict:
                 still = await _request("GET", _client_url("/positions"))
             except MetaApiError:
                 still = []
-            if any(str(p.get("id")) == str(ticket) for p in (still if isinstance(still, list) else [])):
-                raise MetaApiError("MetaApi accepted the close request but the position is still open; try again.")
-    return {"ticket": int(ticket), "volume": float(payload["volume"]) if payload.get("volume") is not None else float(position.get("volume") or 0.0), "price": float(position.get("currentPrice") or 0.0), "retcode": int(result.get("numericCode") or 0)}
+            still_open = any(str(p.get("id")) == str(ticket) for p in (still if isinstance(still, list) else []))
+    return {"ticket": int(ticket), "volume": float(payload["volume"]) if payload.get("volume") is not None else float(position.get("volume") or 0.0), "price": float(position.get("currentPrice") or 0.0), "retcode": int(result.get("numericCode") or 0), "closing": still_open}
 
 
 async def _provisioning_account() -> dict:
