@@ -1624,14 +1624,15 @@ async def main() -> None:
                     if application.updater is None:
                         raise RuntimeError("Telegram updater is not available.")
                     await application.updater.start_polling(allowed_updates=Update.ALL_TYPES)
-            await server.serve()
+                try:
+                    await server.serve()
+                finally:
+                    if application.updater and application.updater.running:
+                        await application.updater.stop()
+                    await application.stop()
         else:
             await server.serve()
     finally:
-        if application is not None:
-            if application.updater and application.updater.running:
-                await application.updater.stop()
-            await application.stop()
         await mt5_engine.shutdown()
 
 
