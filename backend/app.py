@@ -579,6 +579,10 @@ async def trades(user: dict = Depends(current_user)) -> dict:
             account_positions = [p for p in live if str(p["ticket"]) in allowed]
         except RuntimeError:
             pass
+    live_by_ticket = {str(p["ticket"]): {"price_current": p.get("price_current"), "profit": p.get("profit"), "sl": p.get("sl"), "tp": p.get("tp"), "volume": p.get("volume")} for p in account_positions}
+    for row in rows:
+        if row["status"] == "OPEN" and str(row["ticket"]) in live_by_ticket:
+            row["live"] = live_by_ticket[str(row["ticket"])]
     return {"records": rows, "mt5_positions": account_positions}
 
 
@@ -729,6 +733,24 @@ async def backtest(payload: BacktestRequest, user: dict = Depends(current_user))
             return await backtest_engine.run_backtest(payload.pair, payload.timeframe, payload.bars, settings)
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/trades/close-all")
+async def close_all_trades(user: dict = Depends(current_user)) -> dict:
+    """Immediately close every open non-DEMO position belonging to this user on the MT5 terminal."""
+    settings = await db.get_settings()
+    rows = [r for r in await db.open_trades(user["id"]) if r["mode"] != "DEMO"]
+    if not rows:
+        return {"closed": 0, "results": []}
+    results = []
+    async with mt5_engine.account_session(user["id"]):
+        for row in rows:
+            try:
+                await trade_engine._manage_trade_scoped(user["id"], row["id"], "close", settings)
+                results.append({"trade_id": row["id"], "ticket": row["ticket"], "closed": True})
+            except (RuntimeError, ValueError) as exc:
+                results.append({"trade_id": row["id"], "ticket": row["ticket"], "closed": False, "error": str(exc)[:200]})
+    return {"closed": sum(1 for r in results if r["closed"]), "results": results}
 
 
 @app.post("/api/trades/{trade_id}/{action}")
