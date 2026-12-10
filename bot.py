@@ -1518,6 +1518,7 @@ async def post_init(application: Application) -> None:
         if TRADING_ROLE in {"chat", "all"} or TRADING_MODE == "railway_only":
             application.job_queue.run_repeating(refresh_news_feed, interval=30, first=0, name="news-feed-refresh")
             application.job_queue.run_repeating(ai_auto_cycle_job, interval=300, first=60, name="ai-auto-demo-cycle")
+            application.job_queue.run_repeating(ai_auto_tick_job, interval=60, first=20, name="ai-auto-tick")
         app_tz = ZoneInfo(TIMEZONE)
         application.job_queue.run_daily(daily_news, time=local_time(hour=7, minute=0, tzinfo=app_tz), name="daily-news")
         application.job_queue.run_repeating(weekly_reports, interval=60, first=5, name="weekly-user-reports")
@@ -1536,6 +1537,23 @@ async def ai_auto_cycle_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 log.info("AI auto-demo opened trade: %s", json.dumps(state["executed"])[:300])
         except Exception as exc:
             log.warning("AI auto-demo cycle failed: %s", safe_error(exc))
+
+
+async def ai_auto_tick_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Sample live quotes every minute into the AI 15m candle table (leader only, silent)."""
+    from backend import auto_trader, db
+    config = await db.get_setting("ai_auto_trade", {})
+    if not config.get("enabled"):
+        return
+    async with execution_leadership() as leader:
+        if not leader:
+            return
+        try:
+            settings = await db.get_settings()
+            pairs = [p for p in (config.get("pairs") or settings["pairs"][:4])][:6]
+            await auto_trader._record_quote_candles(pairs, settings)
+        except Exception as exc:
+            log.debug("ai auto tick failed: %s", exc)
 
 
 async def trial_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
