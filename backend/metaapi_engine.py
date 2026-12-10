@@ -434,11 +434,19 @@ async def op_close_position(payload: dict) -> dict:
     partial = payload.get("volume") is not None
     # MetaApi's /trade expects a market order against the position, not POSITION_CLOSE
     # MetaApi netting accounts close by opposite market order on the symbol (positionId is rejected)
-    result = await _request("POST", _client_url("/trade"), json_body={
-        "actionType": "ORDER_TYPE_BUY" if pos_type == "POSITION_TYPE_SELL" or pos_type == "SELL" else "ORDER_TYPE_SELL",
-        "symbol": symbol,
-        "volume": float(payload["volume"]) if partial else float(position.get("volume") or 0.01),
-    })
+    if partial:
+        # POSITION_PARTIAL closes part of the position by its id
+        result = await _request("POST", _client_url("/trade"), json_body={
+            "actionType": "POSITION_PARTIAL",
+            "positionId": str(ticket),
+            "volume": float(payload["volume"]),
+        })
+    else:
+        # POSITION_CLOSE_ID closes the whole position by its id (hedging & netting accounts)
+        result = await _request("POST", _client_url("/trade"), json_body={
+            "actionType": "POSITION_CLOSE_ID",
+            "positionId": str(ticket),
+        })
     if result.get("numericCode") not in (0, None) and not result.get("positionId") and "completed" not in str(result.get("message", "")).lower():
         raise MetaApiError(f"MetaApi close request failed: {result.get('message', 'unknown error')}"[:300])
     # MetaApi executes close orders asynchronously — the position can linger for up to
