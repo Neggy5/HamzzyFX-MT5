@@ -152,9 +152,15 @@ async def get_account_status() -> dict:
     global _status_cache
     if _status_cache and time.monotonic() - _status_cache[0] < 5:
         return _status_cache[1]
-    data = await _request("GET", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}/status"), timeout=10)
+    try:
+        data = await _request("GET", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}/status"), timeout=10)
+    except MetaApiError:
+        # some provisioning edges 404 the /status path — fall back to the account record,
+        # which carries the same deploy/connection state
+        data = await _request("GET", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}"), timeout=10)
     if isinstance(data, dict):
-        data.setdefault("deployed", bool(data.get("deployed") or data.get("accountDeployed")))
+        data.setdefault("deployed", bool(data.get("deployed") or data.get("accountDeployed") or data.get("state") == "DEPLOYED"))
+        data.setdefault("connectionStatus", data.get("connectionStatus") or ("CONNECTED" if data.get("state") == "DEPLOYED" else None))
     _status_cache = (time.monotonic(), data if isinstance(data, dict) else {})
     return _status_cache[1]
 
@@ -487,7 +493,7 @@ async def status() -> dict:
     try:
         info = await get_account_status()
         result["state"] = str(info.get("state") or ("deployed" if info.get("deployed") else "undeployed"))
-        result["connected"] = bool(info.get("connected"))
+        result["connected"] = bool(info.get("connected") or str(info.get("connectionStatus") or "").upper() == "CONNECTED")
         result["synchronized"] = bool(info.get("synchronized"))
         result["lastError"] = info.get("message") or _last_error
     except Exception as exc:  # status must never raise into health endpoints
