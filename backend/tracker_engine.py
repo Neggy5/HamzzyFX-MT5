@@ -31,12 +31,18 @@ async def dashboard(user_id: int) -> dict:
     account_guard = None
     workspace = await db.get_workspace(user_id)
     credentials = await db.get_user_broker_credentials(user_id) if workspace and workspace.get("status") == "active" else None
-    if credentials:
+    if credentials or mt5_engine.metaapi_enabled():
         try:
-            async with mt5_engine.credentials_session(credentials):
-                account = await mt5_engine.get_account_info()
-                positions = await mt5_engine.get_positions()
-                account_guard = await risk_manager.account_risk_status(settings, user_id)
+            if mt5_engine.metaapi_enabled():
+                async with mt5_engine.account_session(user_id):
+                    account = await mt5_engine.get_account_info()
+                    positions = await mt5_engine.get_positions()
+                    account_guard = await risk_manager.account_risk_status(settings, user_id)
+            else:
+                async with mt5_engine.credentials_session(credentials):
+                    account = await mt5_engine.get_account_info()
+                    positions = await mt5_engine.get_positions()
+                    account_guard = await risk_manager.account_risk_status(settings, user_id)
             await db.update_user_broker_snapshot(user_id, account)
         except RuntimeError as exc:
             account_error = str(exc)

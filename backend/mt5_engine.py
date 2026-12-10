@@ -29,7 +29,20 @@ _account_user_id: contextvars.ContextVar[int | None] = contextvars.ContextVar("m
 
 @asynccontextmanager
 async def account_session(user_id: int):
-    """Scope broker requests to one user's saved account for this async task."""
+    """Scope broker requests to one user's saved account for this async task.
+
+    When MetaApi is configured it acts as the shared cloud terminal, so no
+    per-user broker credentials are required (and none are expected)."""
+    if metaapi_enabled():
+        from . import db  # noqa: F401  (kept for parity with other modes)
+        token = _account_credentials.set(None)
+        user_token = _account_user_id.set(int(user_id))
+        try:
+            yield
+        finally:
+            _account_credentials.reset(token)
+            _account_user_id.reset(user_token)
+        return
     if not WORKER_QUEUE_ENABLED and not _remote_enabled():
         raise RuntimeError("Private multi-user MT5 workspaces require WORKER_QUEUE_ENABLED=true or the signed HTTPS MT5 bridge. The single-terminal legacy mode cannot safely switch user accounts.")
     from . import db
@@ -58,6 +71,12 @@ async def credentials_session(credentials: dict[str, str]):
 
 def _remote_enabled() -> bool:
     return TRADING_MODE == "railway_plus_vps" and TRADING_ROLE != "bridge"
+
+
+def metaapi_enabled() -> bool:
+    """MetaApi cloud terminal is configured — it serves as the shared MT5 executor."""
+    from . import metaapi_engine
+    return metaapi_engine.is_configured()
 
 
 async def _remote_request(operation: str, payload: dict | None = None) -> Any:
@@ -193,6 +212,9 @@ async def reconnect() -> dict:
 
 
 async def test_user_connection(credentials: dict[str, str]) -> dict:
+    if metaapi_enabled():
+        # MetaApi cloud terminal is the executor — verify it answers and report its account
+        return await get_account_info()
     if not WORKER_QUEUE_ENABLED and not _remote_enabled():
         raise RuntimeError("Enable the outbound Windows Worker or signed HTTPS MT5 bridge before connecting private user accounts.")
     async with credentials_session(credentials):
