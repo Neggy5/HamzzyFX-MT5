@@ -598,7 +598,10 @@ async def manual_mt5_order(payload: ManualOrderRequest, user: dict = Depends(cur
     """Instant BUY/SELL executed as a REAL order on the connected MT5 account (demo terminal while MetaApi account is Demo)."""
     settings = await db.get_settings()
     user_row = await db.get_user(user["id"])
-    premium = bool(user_row and user_row.get("plan") == "Lifetime") or bool(user_row and await trade_engine._is_premium(user["id"])) or user["id"] in ADMIN_IDS
+    plan = (user_row or {}).get("plan") or "Free"
+    premium_until = (user_row or {}).get("premium_until")
+    active_premium = plan in {"Lifetime", "Premium"} and (premium_until is None or str(premium_until) >= datetime.utcnow().strftime("%Y-%m-%d"))
+    premium = active_premium or user["id"] in ADMIN_IDS
     if not premium:
         raise HTTPException(403, "Manual MT5 execution requires an active Premium plan or Admin access.")
     if await db.get_setting(f"user_status:{user['id']}", "active") != "active":
