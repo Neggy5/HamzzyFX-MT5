@@ -431,9 +431,10 @@ async def op_close_position(payload: dict) -> dict:
     pos_type = str(position.get("type") or "").upper()
     partial = payload.get("volume") is not None
     # MetaApi's /trade expects a market order against the position, not POSITION_CLOSE
+    # MetaApi netting accounts close by opposite market order on the symbol (positionId is rejected)
     result = await _request("POST", _client_url("/trade"), json_body={
         "actionType": "ORDER_TYPE_BUY" if pos_type == "POSITION_TYPE_SELL" or pos_type == "SELL" else "ORDER_TYPE_SELL",
-        "positionId": str(ticket),
+        "symbol": symbol,
         "volume": float(payload["volume"]) if partial else float(position.get("volume") or 0.01),
     })
     if result.get("numericCode") not in (0, None):
