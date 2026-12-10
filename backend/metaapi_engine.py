@@ -441,9 +441,7 @@ async def op_close_position(payload: dict) -> dict:
         "volume": float(payload["volume"]) if partial else float(position.get("volume") or 0.01),
     })
     if result.get("numericCode") not in (0, None) and not result.get("positionId") and "completed" not in str(result.get("message", "")).lower():
-        logging.getLogger("uvicorn.error").warning("MetaApi close response: %s", json.dumps(result)[:500])
         raise MetaApiError(f"MetaApi close request failed: {result.get('message', 'unknown error')}"[:300])
-    logging.getLogger("uvicorn.error").warning("MetaApi close raw result: %s | pos_type=%s symbol=%s volume=%s", json.dumps(result)[:400], pos_type, symbol, payload.get("volume") or position.get("volume"))
     # verify the position actually disappeared before reporting success (ambiguous responses only)
     if result.get("numericCode") not in (0, None):
         for _ in range(5):
