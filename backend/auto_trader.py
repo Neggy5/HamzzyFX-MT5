@@ -30,7 +30,7 @@ async def _db_write():
     async with aiosqlite.connect(DB_PATH) as conn:
         yield conn
 
-TIMEFRAME = "M15"
+TIMEFRAME = "15m"
 CANDLES = 60
 COOLDOWN_MINUTES = 45
 PROMPT = (
