@@ -20,8 +20,14 @@ import httpx
 
 from .config import METAAPI_ACCOUNT_ID, METAAPI_REGION, METAAPI_TOKEN
 
-_PROVISIONING_HOST = "https://mt-provisioning-api-v1.{region}.agiliumtrade.ai/users/current"
-_CLIENT_HOST = "https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/{account_id}"
+_PROVISIONING_HOSTS = (
+    "https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai/users/current",
+    "https://mt-provisioning-api-v1.{region}.agiliumtrade.ai/users/current",
+)
+_CLIENT_HOSTS = (
+    "https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/{account_id}",
+    "https://mt-client-api-v1.{region}.agiliumtrade.agiliumtrade.ai/users/current/accounts/{account_id}",
+)
 
 TIMEFRAME_MAP = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "4h": "4h", "1d": "1d"}
 ENTRY_CODES = {"DEAL_ENTRY_IN": 0, "DEAL_ENTRY_OUT": 1, "DEAL_ENTRY_INOUT": 2, "DEAL_ENTRY_OUT_BY": 3}
@@ -72,16 +78,44 @@ def _client() -> httpx.AsyncClient:
 
 
 def _provisioning_url(path: str = "") -> str:
-    return _PROVISIONING_HOST.format(region=METAAPI_REGION) + path
+    return _PROVISIONING_HOSTS[0] + path
 
 
 def _client_url(path: str = "") -> str:
-    return _CLIENT_HOST.format(region=METAAPI_REGION, account_id=METAAPI_ACCOUNT_ID) + path
+    return _CLIENT_HOSTS[0].format(region=METAAPI_REGION, account_id=METAAPI_ACCOUNT_ID) + path
+
+
+def _url_candidates(url: str) -> list[str]:
+    """Alternate hosts for the same API path — MetaApi regional edges occasionally
+    serve a stale Kubernetes fake certificate; retrying the alternate domain works."""
+    candidates = [url]
+    if "/users/current/accounts" in url and "mt-client-api-v1" in url:
+        for template in _CLIENT_HOSTS[1:]:
+            alt = template.format(region=METAAPI_REGION, account_id=METAAPI_ACCOUNT_ID)
+            suffix = url.split("/accounts/" + METAAPI_ACCOUNT_ID, 1)
+            if len(suffix) == 2:
+                candidates.append(alt + suffix[1])
+    elif "mt-provisioning-api-v1" in url and "/users/current" in url:
+        suffix = url.split("/users/current", 1)
+        if len(suffix) == 2:
+            for template in _PROVISIONING_HOSTS[1:]:
+                candidates.append(template.format(region=METAAPI_REGION) + suffix[1])
+    return list(dict.fromkeys(candidates))
 
 
 async def _request(method: str, url: str, json_body: Any = None, timeout: float = 30) -> Any:
-    async with _client() as client:
-        response = await client.request(method, url, json=json_body, timeout=timeout)
+    last_exc: Exception | None = None
+    for candidate in _url_candidates(url):
+        try:
+            async with _client() as client:
+                response = await client.request(method, candidate, json=json_body, timeout=timeout)
+        except httpx.HTTPError as exc:
+            last_exc = exc
+            _set_error(f"MetaApi connection failed: {type(exc).__name__}")
+            continue
+        break
+    else:
+        raise MetaApiError(_last_error or f"MetaApi unreachable: {last_exc}") from last_exc
     text = response.text[:300]
     if response.status_code in {401, 403}:
         _set_error(f"MetaApi authorization failed ({response.status_code}).")
