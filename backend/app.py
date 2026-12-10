@@ -655,7 +655,7 @@ async def metaapi_trade_debug(payload: dict, user: dict = Depends(current_user))
         return {"data": data}
     async with mt5_engine.account_session(user["id"]):
         result = await _mapi._request("POST", _mapi._client_url("/trade"), json_body=payload)
-        positions = await _mapi.get_positions()
+        positions = await mt5_engine.get_positions()
     return {"result": result, "positions": [(p.get("id"), p.get("type"), p.get("symbol"), p.get("volume")) for p in positions]}
 
 
