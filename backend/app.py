@@ -648,9 +648,10 @@ async def metaapi_trade_debug(payload: dict, user: dict = Depends(current_user))
     """TEMP admin debug: send an arbitrary MetaApi /trade body to find the working close contract."""
     if user["id"] not in ADMIN_IDS:
         raise HTTPException(403, "Admin only.")
+    import backend.metaapi_engine as _mapi
     async with mt5_engine.account_session(user["id"]):
-        result = await mt5_engine._request("POST", mt5_engine._client_url("/trade"), json_body=payload)
-        positions = await mt5_engine.get_positions()
+        result = await _mapi._request("POST", _mapi._client_url("/trade"), json_body=payload)
+        positions = await _mapi.get_positions()
     return {"result": result, "positions": [(p.get("id"), p.get("type"), p.get("symbol"), p.get("volume")) for p in positions]}
 
 
