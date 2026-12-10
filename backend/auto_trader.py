@@ -155,6 +155,30 @@ async def _fresh_candles(pair: str, settings: dict) -> list[dict]:
     raise RuntimeError("no fresh candle feed (MT5 and Yahoo both stale/unavailable)")
 
 
+async def _record_quote_candles(pairs: list[str], settings: dict) -> None:
+    """Build our own 15m OHLC history from live MetaApi quotes (MetaApi candle feeds are stale)."""
+    bucket = int(time.time()) // 900 * 900
+    async with _db_write() as conn:
+        await conn.execute("CREATE TABLE IF NOT EXISTS ai_candles(pair TEXT NOT NULL, bucket INTEGER NOT NULL, open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, PRIMARY KEY(pair, bucket))")
+        for pair in pairs:
+            try:
+                quote = await mt5_engine.get_quote(pair, settings)
+            except (RuntimeError, ValueError):
+                continue
+            mid = (float(quote["bid"]) + float(quote["ask"])) / 2
+            await conn.execute("INSERT OR IGNORE INTO ai_candles(pair,bucket,open,high,low,close) VALUES(?,?,?,?,?,?)", (pair, bucket, mid, mid, mid, mid))
+            await conn.execute("UPDATE ai_candles SET high=MAX(high,?), low=MIN(low,?), close=? WHERE pair=? AND bucket=?", (mid, mid, mid, pair, bucket))
+        await conn.commit()
+
+
+async def _recorded_candles(pair: str) -> list[dict]:
+    async with _db_write() as conn:
+        conn.row_factory = None
+        async with conn.execute("SELECT bucket, open, high, low, close FROM ai_candles WHERE pair=? ORDER BY bucket DESC LIMIT ?", (pair, CANDLES)) as cur:
+            rows = await cur.fetchall()
+    return [{"time": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": 0.0} for r in reversed(rows)]
+
+
 async def run_cycle(context=None) -> dict:
     """One scan-and-trade pass. Safe to call from the scheduler or the admin endpoint."""
     settings = await db.get_settings()
@@ -170,6 +194,10 @@ async def run_cycle(context=None) -> dict:
     volume = float(config.get("volume", 0.01))
 
     open_rows = await db.open_trades(user_id, "DEMO")
+    try:
+        await _record_quote_candles(pairs, settings)
+    except Exception as exc:
+        log.warning("ai candle recorder failed: %s", exc)
     open_auto = [t for t in open_rows if (t.get("meta") or {}).get("ai_auto")]
     decisions = []
     executed = None
@@ -182,8 +210,12 @@ async def run_cycle(context=None) -> dict:
                 continue
             try:
                 candles = await _fresh_candles(pair, settings)
-            except RuntimeError as exc:
-                decisions.append({"pair": pair, "side": "SKIP", "reason": str(exc)[:160]})
+            except RuntimeError:
+                candles = []
+            if len(candles) < 12:
+                candles = await _recorded_candles(pair)
+            if len(candles) < 12:
+                decisions.append({"pair": pair, "side": "SKIP", "reason": f"building live candle history ({len(candles)}/12 bars so far — ready in a few hours)"})
                 continue
             quote = await mt5_engine.get_quote(pair, settings)
             decision = await _ask_ai(candles, quote, pair)
