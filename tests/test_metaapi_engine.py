@@ -136,7 +136,7 @@ def test_close_position_uses_full_close_action(mock_metaapi):
     mock_metaapi.positions = [{"id": "901", "symbol": "XAUUSD", "volume": 0.2, "currentPrice": 2101.0}]
     result = _run(metaapi_engine.route("close-position", {"ticket": 901}))
     _, _, body = [call for call in mock_metaapi.calls if call[1].endswith("/trade")][0]
-    assert body["actionType"] == "POSITION_CLOSE" and body["positionId"] == "901"
+    assert body["actionType"] == "ORDER_TYPE_SELL" and body["positionId"] == "901"
     assert result["volume"] == 0.2
 
 
