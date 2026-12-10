@@ -439,6 +439,22 @@ async def op_close_position(payload: dict) -> dict:
     })
     if result.get("numericCode") not in (0, None) and not result.get("positionId") and "completed" not in str(result.get("message", "")).lower():
         raise MetaApiError(f"MetaApi close request failed: {result.get('message', 'unknown error')}"[:300])
+    # verify the position actually disappeared before reporting success
+    for _ in range(5):
+        await asyncio.sleep(1)
+        try:
+            rows = await _request("GET", _client_url(f"/positions/{ticket}"))
+        except MetaApiError:
+            rows = {}
+        if not rows:
+            break
+    else:
+        try:
+            still = await _request("GET", _client_url("/positions"))
+        except MetaApiError:
+            still = []
+        if any(str(p.get("id")) == str(ticket) for p in (still if isinstance(still, list) else [])):
+            raise MetaApiError("MetaApi accepted the close request but the position is still open; try again.")
     return {"ticket": int(ticket), "volume": float(payload["volume"]) if payload.get("volume") is not None else float(position.get("volume") or 0.0), "price": float(position.get("currentPrice") or 0.0), "retcode": int(result.get("numericCode") or 0)}
 
 
