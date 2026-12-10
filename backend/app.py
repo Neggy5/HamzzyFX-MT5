@@ -649,6 +649,10 @@ async def metaapi_trade_debug(payload: dict, user: dict = Depends(current_user))
     if user["id"] not in ADMIN_IDS:
         raise HTTPException(403, "Admin only.")
     import backend.metaapi_engine as _mapi
+    if isinstance(payload, dict) and payload.get("path"):
+        async with mt5_engine.account_session(user["id"]):
+            data = await _mapi._request("GET", _mapi._client_url(str(payload["path"])))
+        return {"data": data}
     async with mt5_engine.account_session(user["id"]):
         result = await _mapi._request("POST", _mapi._client_url("/trade"), json_body=payload)
         positions = await _mapi.get_positions()
