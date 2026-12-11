@@ -564,7 +564,9 @@ async def voice_websocket(websocket: WebSocket) -> None:
 @app.middleware("http")
 async def no_cache_api(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path.startswith("/api/") or request.url.path.startswith("/ws/"):
+    # /api and the mini-app shell: Telegram's webview caches aggressively, so the
+    # HTML must never be cached either — otherwise users see an old version of the app.
+    if request.url.path.startswith(("/api/", "/ws/")) or request.url.path in {"", "/", "/index.html"}:
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return response
 
