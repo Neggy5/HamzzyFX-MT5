@@ -42,6 +42,7 @@ _transport: httpx.AsyncBaseTransport | None = None  # overridable for unit tests
 _spec_cache: dict[str, tuple[float, dict]] = {}
 _spec_cache_ttl = 300.0
 _status_cache: tuple[float, dict] | None = None
+_deploy_block_until: float | None = None
 
 
 class MetaApiError(RuntimeError):
@@ -181,7 +182,19 @@ async def ensure_deployed(max_wait: float = 60.0) -> dict:
     global _status_cache
     status = await get_account_status()
     if not status.get("deployed"):
-        await _request("POST", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}/deploy"), json_body={})
+        global _deploy_block_until
+        if _deploy_block_until and time.monotonic() < _deploy_block_until:
+            raise MetaApiError(_last_error or "MetaApi deployment temporarily blocked (previous failure).")
+        try:
+            await _request("POST", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}/deploy"), json_body={})
+        except MetaApiError as exc:
+            # A 403 here means MetaApi refused deployment (e.g. "please top up your
+            # account" — billing), not a token problem. Stop hammering the endpoint
+            # (their rate limit is 125 requests / 10 min) and surface the real reason.
+            _deploy_block_until = time.monotonic() + 600
+            if "top up" in str(exc).lower():
+                _set_error("MetaApi cannot deploy the trading terminal: your MetaApi account needs a top-up at app.metaapi.cloud.")
+            raise
         # The cached account record predates the deploy request; force the next poll
         # to read the updated provisioning state.
         _status_cache = None
