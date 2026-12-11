@@ -566,7 +566,7 @@ async def no_cache_api(request: Request, call_next):
     response = await call_next(request)
     # /api and the mini-app shell: Telegram's webview caches aggressively, so the
     # HTML must never be cached either — otherwise users see an old version of the app.
-    if request.url.path.startswith(("/api/", "/ws/")) or request.url.path in {"", "/", "/index.html"}:
+    if request.url.path.startswith(("/api/", "/ws/")) or request.url.path in {"", "/", "/index.html", "/mini"}:
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return response
 
@@ -1635,5 +1635,10 @@ async def on_startup() -> None:
 async def home() -> FileResponse:
     return FileResponse(ROOT / "mini_app" / "index.html")
 
+
+@app.get("/mini")
+async def mini_app_fresh():
+    """Fresh copy of the mini app under a new path — Telegram's webview caches the old URL forever."""
+    return FileResponse(ROOT / "mini_app" / "index.html")
 
 app.mount("/", StaticFiles(directory=ROOT / "mini_app", html=True), name="mini_app")
