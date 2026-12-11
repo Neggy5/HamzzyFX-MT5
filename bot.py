@@ -24,6 +24,9 @@ from backend.security import is_admin, safe_error
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("hamzzyfx.bot")
+# HTTPX request URLs can contain the Telegram bot token; never log them at INFO.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 COMMANDS = [
     ("start", "Open HamzzyFX"), ("menu", "Show bot commands"), ("trading", "Choose Demo, Prop or Real mode"),

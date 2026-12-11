@@ -14,7 +14,7 @@ class MetaApiMock:
     def __init__(self):
         self.calls: list[tuple[str, str, object]] = []
         self.account_status = {"deployed": True, "connected": True, "synchronized": True, "state": "DEPLOYED"}
-        self.account = {"login": 1234567, "type": "demo", "server": "Demo-Server"}
+        self.account = {"login": 1234567, "type": "cloud", "server": "Demo-Server", "state": "DEPLOYED"}
         self.info = {"login": 1234567, "broker": "Demo-Server", "currency": "USD", "balance": 10000.0, "equity": 10150.0, "margin": 100.0, "freeMargin": 9900.0, "leverage": 100}
         self.spec = {"symbol": "XAUUSD", "digits": 2, "point": 0.01, "minVolume": 0.01, "maxVolume": 50, "volumeStep": 0.01, "stopsLevel": 20, "tickValue": 1.0, "tickSize": 0.01}
         self.price = {"symbol": "XAUUSD", "time": "2026-12-10T09:30:00.000Z", "bid": 2100.50, "ask": 2100.90}
@@ -31,12 +31,13 @@ class MetaApiMock:
             outer.calls.append((request.method, request.url.path, body))
             path = request.url.path
             json_response = {}
-            if path.endswith("/status"):
-                json_response = outer.account_status
-            elif path.endswith(f"/accounts/{config.METAAPI_ACCOUNT_ID}") and request.method == "GET":
+            if path.endswith(f"/accounts/{config.METAAPI_ACCOUNT_ID}") and request.method == "GET":
                 json_response = outer.account
+            elif path.endswith("/status"):
+                return httpx.Response(404, json={"message": "Not Found"})
             elif path.endswith("/deploy"):
                 outer.account_status["deployed"] = True
+                outer.account["state"] = "DEPLOYED"
                 json_response = outer.account_status
             elif path.endswith("/account-information"):
                 json_response = outer.info
@@ -145,7 +146,11 @@ def test_status_reports_state_and_error(mock_metaapi):
     assert result["configured"] is True
     assert result["accountId"] == config.METAAPI_ACCOUNT_ID
     assert result["connected"] is True and result["synchronized"] is True
-    assert result["state"] in {"DEPLOYED", "deployed"}
+    assert result["state"] == "DEPLOYED"
+    paths = [path for _, path, _ in mock_metaapi.calls]
+    assert any(path.endswith(f"/accounts/{config.METAAPI_ACCOUNT_ID}") for path in paths)
+    assert any(path.endswith("/account-information") for path in paths)
+    assert not any(path.endswith("/status") for path in paths)
 
 
 def test_status_reports_not_configured(monkeypatch):
@@ -157,6 +162,7 @@ def test_status_reports_not_configured(monkeypatch):
 
 def test_deploy_is_requested_when_account_undeployed(mock_metaapi):
     mock_metaapi.account_status = {"deployed": False, "connected": False, "synchronized": False}
+    mock_metaapi.account["state"] = "UNDEPLOYED"
     _run(metaapi_engine.route("positions", {}))
     assert any(path.endswith("/deploy") and method == "PUT" for method, path, _ in mock_metaapi.calls)
 

@@ -156,24 +156,24 @@ def _iso_to_epoch(value: Any) -> int:
 
 
 async def get_account_status() -> dict:
-    """Provisioning deploy/sync state for the configured account."""
+    """Read deployment state from the MetaApi provisioning account resource."""
     global _status_cache
     if _status_cache and time.monotonic() - _status_cache[0] < 5:
         return _status_cache[1]
-    try:
-        data = await _request("GET", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}/status"), timeout=10)
-    except MetaApiError:
-        try:
-            # some provisioning edges 404 the /status path — fall back to the account record,
-            # which carries the same deploy/connection state
-            data = await _request("GET", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}"), timeout=10)
-        except MetaApiError:
-            data = {}
-    if isinstance(data, dict):
-        data.setdefault("deployed", bool(data.get("deployed") or data.get("accountDeployed") or data.get("state") == "DEPLOYED"))
-        data.setdefault("connectionStatus", data.get("connectionStatus") or ("CONNECTED" if data.get("state") == "DEPLOYED" else None))
-    _status_cache = (time.monotonic(), data if isinstance(data, dict) else {})
-    return _status_cache[1]
+    data = await _request(
+        "GET",
+        _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}"),
+        timeout=10,
+    )
+    if not isinstance(data, dict):
+        raise MetaApiError("MetaApi returned an invalid account resource.")
+    state = str(data.get("state") or "").upper()
+    data["deployed"] = bool(
+        data.get("deployed") or data.get("accountDeployed") or state == "DEPLOYED"
+    )
+    # A deployed cloud replica is not proof of a connected/synchronized terminal.
+    _status_cache = (time.monotonic(), data)
+    return data
 
 
 async def ensure_deployed(max_wait: float = 60.0) -> dict:
@@ -182,6 +182,9 @@ async def ensure_deployed(max_wait: float = 60.0) -> dict:
     status = await get_account_status()
     if not status.get("deployed"):
         await _request("PUT", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}/deploy"), json_body={})
+        # The cached account record predates the deploy request; force the next poll
+        # to read the updated provisioning state.
+        _status_cache = None
         deadline = time.monotonic() + max_wait
         while time.monotonic() < deadline:
             await asyncio.sleep(3)
@@ -536,21 +539,35 @@ async def route(operation: str, payload: dict | None = None) -> Any:
 
 
 async def status() -> dict:
-    """Health snapshot for the workspace status endpoint."""
-    global _last_error, _status_cache
-    result = {"configured": is_configured(), "accountId": METAAPI_ACCOUNT_ID or None, "state": "not-configured", "connected": False, "synchronized": False, "lastError": _last_error}
+    """Health snapshot based on deployment plus a successful terminal data read."""
+    global _last_error
+    result = {
+        "configured": is_configured(),
+        "accountId": METAAPI_ACCOUNT_ID or None,
+        "state": "not-configured",
+        "connected": False,
+        "synchronized": False,
+        "lastError": _last_error,
+    }
     if not is_configured():
         return result
     try:
-        info = await get_account_status()
-        result["state"] = str(info.get("state") or ("deployed" if info.get("deployed") else "undeployed"))
-        result["connected"] = bool(info.get("connected") or str(info.get("connectionStatus") or "").upper() == "CONNECTED")
-        result["synchronized"] = bool(info.get("synchronized"))
-        result["lastError"] = info.get("message")
-        if not result["lastError"]:
+        account = await get_account_status()
+        state = str(account.get("state") or ("DEPLOYED" if account.get("deployed") else "UNDEPLOYED")).upper()
+        result["state"] = state
+        # Do not infer a terminal connection from DEPLOYED alone. MetaApi's
+        # account-information RPC is only available once the terminal is ready.
+        if account.get("deployed"):
+            info = await _request("GET", _client_url("/account-information"), timeout=10)
+            if not isinstance(info, dict) or not {"balance", "equity"}.issubset(info):
+                raise MetaApiError("MetaApi terminal is deployed but account information is not synchronized yet.")
+            result["connected"] = True
+            result["synchronized"] = True
+            result["lastError"] = None
             _last_error = None
-    except Exception as exc:  # status must never raise into health endpoints
-        result["state"] = "error"
+        else:
+            result["lastError"] = str(account.get("message") or "MetaApi account is not deployed.")
+    except Exception as exc:  # health endpoints must remain available during provider outages
         result["lastError"] = str(exc)[:300]
         _set_error(str(exc))
     return result

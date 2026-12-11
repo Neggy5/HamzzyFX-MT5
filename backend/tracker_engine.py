@@ -3,6 +3,7 @@ from __future__ import annotations
 import aiosqlite
 
 from . import analysis_engine, db, demo_engine, mt5_engine, risk_manager
+from .security import is_admin
 
 
 async def get_trackers() -> list[dict]:
@@ -31,9 +32,12 @@ async def dashboard(user_id: int) -> dict:
     account_guard = None
     workspace = await db.get_workspace(user_id)
     credentials = await db.get_user_broker_credentials(user_id) if workspace and workspace.get("status") == "active" else None
-    if credentials or mt5_engine.metaapi_enabled():
+    # METAAPI_* represents the operator's shared demo account, not an account
+    # belonging to every Telegram user. Only admins may view/control that account.
+    shared_metaapi = mt5_engine.metaapi_enabled() and is_admin(user_id)
+    if credentials or shared_metaapi:
         try:
-            if mt5_engine.metaapi_enabled():
+            if shared_metaapi:
                 async with mt5_engine.account_session(user_id):
                     account = await mt5_engine.get_account_info()
                     positions = await mt5_engine.get_positions()
@@ -48,14 +52,14 @@ async def dashboard(user_id: int) -> dict:
             account_error = str(exc)
     else:
         account_error = "Your private workspace is activated after payment. Connect your MT5 account in Workspace Settings."
-    if account and (credentials or mt5_engine.metaapi_enabled()):
+    if account and (credentials or shared_metaapi):
         async with mt5_engine.account_session(user_id):
             demo = await demo_engine.update_demo_equity(user_id, settings)
     else:
         demo = await demo_engine.demo_summary(user_id)
     prop = None
     if settings["features"].get("prop_mode", True) and account:
-        if mt5_engine.metaapi_enabled():
+        if shared_metaapi:
             async with mt5_engine.account_session(user_id):
                 prop = await risk_manager.get_prop_status(user_id)
         else:
