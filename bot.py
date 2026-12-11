@@ -9,6 +9,8 @@ from datetime import datetime, time as local_time, timezone
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
+from pathlib import Path
+
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, MenuButtonWebApp, Update, WebAppInfo
 from telegram.ext import Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, PreCheckoutQueryHandler, filters
 import uvicorn
@@ -42,12 +44,29 @@ COMMANDS = [
 ]
 
 
+_MINI_V = None
+
+
+def _mini_version() -> str:
+    """Cache-buster derived from the mini app file mtime — changes on every deploy so Telegram's webview can never serve a stale copy."""
+    global _MINI_V
+    if _MINI_V is None:
+        try:
+            _MINI_V = str(int((Path(__file__).parent / "mini_app" / "index.html").stat().st_mtime))
+        except OSError:
+            _MINI_V = "1"
+    return _MINI_V
+
+
 def mini_url(path: str = "") -> str | None:
     if not MINI_APP_URL:
         return None
     base = MINI_APP_URL if MINI_APP_URL.endswith("/") else MINI_APP_URL + "/"
     url = base + path.lstrip("/")
-    return url if urlparse(url).scheme == "https" else None
+    if urlparse(url).scheme != "https":
+        return None
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}v={_mini_version()}"
 
 
 def mini_keyboard(path: str = "") -> InlineKeyboardMarkup | None:
