@@ -41,6 +41,10 @@ def decrypt_secret(value: str) -> str:
 def verify_telegram_init_data(init_data: str, max_age_seconds: int = 86400) -> dict | None:
     if not BOT_TOKEN or not init_data:
         return None
+    # Telegram's newer webviews reject headers containing raw newlines; the mini app
+    # encodes them as the ||NL|| sentinel before sending — decode back here.
+    if "||NL||" in init_data and "\n" not in init_data:
+        init_data = init_data.replace("||NL||", "\n")
     try:
         pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
         data = dict(pairs)
