@@ -181,7 +181,7 @@ async def ensure_deployed(max_wait: float = 60.0) -> dict:
     global _status_cache
     status = await get_account_status()
     if not status.get("deployed"):
-        await _request("PUT", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}/deploy"), json_body={})
+        await _request("POST", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}/deploy"), json_body={})
         # The cached account record predates the deploy request; force the next poll
         # to read the updated provisioning state.
         _status_cache = None
