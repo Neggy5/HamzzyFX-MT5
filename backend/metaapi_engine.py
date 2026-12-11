@@ -23,8 +23,8 @@ import httpx
 from .config import METAAPI_ACCOUNT_ID, METAAPI_REGION, METAAPI_TOKEN
 
 _PROVISIONING_HOSTS = (
-    "https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai/users/current",
     "https://mt-provisioning-api-v1.{region}.agiliumtrade.ai/users/current",
+    "https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai/users/current",
 )
 _CLIENT_HOSTS = (
     "https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/{account_id}",
