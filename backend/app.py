@@ -1636,6 +1636,17 @@ async def home() -> FileResponse:
     return FileResponse(ROOT / "mini_app" / "index.html")
 
 
+@app.post("/api/client-log")
+async def client_log(request: Request) -> dict:
+    """Diagnostics: the mini app reports JS errors/boot progress here (no auth; message only, no initData)."""
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    log.warning("CLIENT: %s", str(payload.get("msg") or payload)[:400])
+    return {"ok": True}
+
+
 @app.get("/api/build")
 async def build_id() -> dict:
     """Mini app self-healing: the page compares this against its localStorage build and reloads itself when stale."""
