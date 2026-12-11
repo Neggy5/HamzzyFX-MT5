@@ -23,8 +23,8 @@ import httpx
 from .config import METAAPI_ACCOUNT_ID, METAAPI_REGION, METAAPI_TOKEN
 
 _PROVISIONING_HOSTS = (
-    "https://mt-provisioning-api-v1.{region}.agiliumtrade.ai/users/current",
     "https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai/users/current",
+    "https://mt-provisioning-api-v1.{region}.agiliumtrade.ai/users/current",
 )
 _CLIENT_HOSTS = (
     "https://mt-client-api-v1.{region}.agiliumtrade.ai/users/current/accounts/{account_id}",
@@ -163,9 +163,12 @@ async def get_account_status() -> dict:
     try:
         data = await _request("GET", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}/status"), timeout=10)
     except MetaApiError:
-        # some provisioning edges 404 the /status path — fall back to the account record,
-        # which carries the same deploy/connection state
-        data = await _request("GET", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}"), timeout=10)
+        try:
+            # some provisioning edges 404 the /status path — fall back to the account record,
+            # which carries the same deploy/connection state
+            data = await _request("GET", _provisioning_url(f"/accounts/{METAAPI_ACCOUNT_ID}"), timeout=10)
+        except MetaApiError:
+            data = {}
     if isinstance(data, dict):
         data.setdefault("deployed", bool(data.get("deployed") or data.get("accountDeployed") or data.get("state") == "DEPLOYED"))
         data.setdefault("connectionStatus", data.get("connectionStatus") or ("CONNECTED" if data.get("state") == "DEPLOYED" else None))
