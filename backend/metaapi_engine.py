@@ -546,7 +546,9 @@ async def status() -> dict:
         result["state"] = str(info.get("state") or ("deployed" if info.get("deployed") else "undeployed"))
         result["connected"] = bool(info.get("connected") or str(info.get("connectionStatus") or "").upper() == "CONNECTED")
         result["synchronized"] = bool(info.get("synchronized"))
-        result["lastError"] = info.get("message") or _last_error
+        result["lastError"] = info.get("message")
+        if not result["lastError"]:
+            _last_error = None
     except Exception as exc:  # status must never raise into health endpoints
         result["state"] = "error"
         result["lastError"] = str(exc)[:300]
