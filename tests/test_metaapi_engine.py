@@ -164,7 +164,7 @@ def test_deploy_is_requested_when_account_undeployed(mock_metaapi):
     mock_metaapi.account_status = {"deployed": False, "connected": False, "synchronized": False}
     mock_metaapi.account["state"] = "UNDEPLOYED"
     _run(metaapi_engine.route("positions", {}))
-    assert any(path.endswith("/deploy") and method == "PUT" for method, path, _ in mock_metaapi.calls)
+    assert any(path.endswith("/deploy") and method == "POST" for method, path, _ in mock_metaapi.calls)
 
 
 def _run(awaitable):
