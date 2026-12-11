@@ -61,8 +61,8 @@ def _mini_version() -> str:
 def mini_url(path: str = "") -> str | None:
     if not MINI_APP_URL:
         return None
-    base = MINI_APP_URL if MINI_APP_URL.endswith("/") else MINI_APP_URL + "/"
-    url = base + path.lstrip("/")
+    base = MINI_APP_URL.rstrip("/")
+    url = f"{base}/{path.lstrip('/')}" if path else base
     if urlparse(url).scheme != "https":
         return None
     sep = "&" if "?" in url else "?"

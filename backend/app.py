@@ -1637,6 +1637,7 @@ async def home() -> FileResponse:
 
 
 @app.get("/mini")
+@app.get("/mini/")
 async def mini_app_fresh():
     """Fresh copy of the mini app under a new path — Telegram's webview caches the old URL forever."""
     return FileResponse(ROOT / "mini_app" / "index.html")
