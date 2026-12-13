@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -18,14 +19,12 @@ from datetime import datetime, timedelta, timezone
 import aiosqlite
 import httpx
 
-import aiosqlite
-import contextlib
-
-from . import copy_trader, db, demo_engine, mt5_engine, telegram_notify
+from . import analysis_engine, copy_trader, db, demo_engine, mt5_engine, news_engine, telegram_notify
 from .ai_engine import settings_for_ai
 from .config import ADMIN_IDS, DB_PATH
 
 log = logging.getLogger(__name__)
+_cycle_lock = asyncio.Lock()
 
 
 @contextlib.asynccontextmanager
@@ -38,7 +37,8 @@ CANDLES = 60
 COOLDOWN_MINUTES = 45
 PROMPT = (
     "You are a disciplined forex trading assistant running a DEMO (simulated) account. "
-    "Analyze the candles and decide ONE trade. Rules: risk-reward at least 1:1.5, "
+    "Analyze the candles and supplied multi-timeframe market structure and decide ONE trade. "
+    "Prefer alignment across 5m, 15m, 1h and 4h; never invent missing data. Rules: risk-reward at least 1:1.5, "
     "stop-loss must be a sane distance (10-60 pips for FX, wider for gold/crypto/indices), "
     "be selective: answer WAIT unless the setup is clear. "
     "Reply with ONLY a JSON object, no markdown, no explanation outside JSON, "
@@ -73,9 +73,15 @@ def _parse_decision(text: str) -> dict | None:
     if side not in {"BUY", "SELL", "WAIT"}:
         return None
     try:
-        data["sl_pips"] = max(1.0, float(data.get("sl_pips") or 0))
-        data["tp_pips"] = max(1.0, float(data.get("tp_pips") or 0))
-        data["confidence"] = max(0.0, min(100.0, float(data.get("confidence") or 0)))
+        data["sl_pips"] = float(data.get("sl_pips") or 0)
+        data["tp_pips"] = float(data.get("tp_pips") or 0)
+        data["confidence"] = float(data.get("confidence") or 0)
+        if not all(math.isfinite(data[k]) for k in ("sl_pips", "tp_pips", "confidence")):
+            return None
+        if side != "WAIT" and (data["sl_pips"] <= 0 or data["tp_pips"] <= 0):
+            return None
+        if not 0 <= data["confidence"] <= 100:
+            return None
     except (TypeError, ValueError):
         return None
     data["pair"] = str(data.get("pair", "")).upper()
@@ -83,7 +89,7 @@ def _parse_decision(text: str) -> dict | None:
     return data
 
 
-async def _ask_ai(candles: list[dict], quote: dict, pair: str) -> dict | None:
+async def _ask_ai(candles: list[dict], quote: dict, pair: str, mtf_context: dict | None = None) -> dict | None:
     ai = await settings_for_ai()
     if not ai.get("api_key") or not ai.get("enabled"):
         raise RuntimeError("AI provider is not configured or disabled.")
@@ -91,7 +97,7 @@ async def _ask_ai(candles: list[dict], quote: dict, pair: str) -> dict | None:
         "model": ai["model"],
         "messages": [
             {"role": "system", "content": PROMPT},
-            {"role": "user", "content": f"Pair: {pair}\n\nRecent {TIMEFRAME} candles (UTC):\n" + _candle_block(candles, quote)},
+            {"role": "user", "content": f"Pair: {pair}\nMulti-timeframe market structure: {json.dumps(mtf_context or {}, ensure_ascii=False)}\n\nRecent {TIMEFRAME} candles (UTC):\n" + _candle_block(candles, quote)},
         ],
         "temperature": 0.2,
         "max_tokens": 300,
@@ -102,7 +108,7 @@ async def _ask_ai(candles: list[dict], quote: dict, pair: str) -> dict | None:
         if attempt:
             await asyncio.sleep(4 * attempt)
         try:
-            async with httpx.AsyncClient(verify=False, timeout=90) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
                 response = await client.post(url, headers={"Authorization": f"Bearer {ai['api_key']}"}, json=body)
                 response.raise_for_status()
                 payload = response.json()
@@ -148,12 +154,12 @@ async def _fresh_candles(pair: str, settings: dict) -> list[dict]:
     """MetaApi candles if fresh, else Yahoo; raise if both stale."""
     try:
         candles = await mt5_engine.get_candles(pair, TIMEFRAME, CANDLES, settings)
-        if candles and (time.time() - candles[0]["time"]) / 60 <= 180:
+        if candles and (time.time() - candles[-1]["time"]) / 60 <= 45:
             return candles
     except (RuntimeError, ValueError):
         pass
     candles = await _yahoo_candles(pair)
-    if candles and (time.time() - candles[0]["time"]) / 60 <= 180:
+    if candles and (time.time() - candles[-1]["time"]) / 60 <= 45:
         return candles
     raise RuntimeError("no fresh candle feed (MT5 and Yahoo both stale/unavailable)")
 
@@ -183,15 +189,34 @@ async def _recorded_candles(pair: str) -> list[dict]:
 
 
 async def run_cycle(context=None) -> dict:
-    """One scan-and-trade pass. Safe to call from the scheduler or the admin endpoint."""
+    """Run one serialized AI DEMO scan. Concurrent scheduler/API calls are ignored."""
+    if _cycle_lock.locked():
+        return {"skipped": "another auto-trade cycle is already running"}
+    async with _cycle_lock:
+        return await _run_cycle_locked(context)
+
+
+async def _run_cycle_locked(context=None) -> dict:
+    """Implementation for the serialized DEMO-only scan."""
     settings = await db.get_settings()
     config = await db.get_setting("ai_auto_trade", {})
     if not config.get("enabled"):
         return {"skipped": "disabled"}
     if await db.get_setting("bot_paused", False):
-        return {"skipped": "paused"}
+        return {"skipped": "bot paused"}
+    paused_until = await db.get_setting("ai_auto_paused_until", "")
+    if paused_until:
+        try:
+            if datetime.fromisoformat(paused_until) > datetime.now(timezone.utc):
+                return {"skipped": "AI auto-trading is in its loss-limit cool-off period", "paused_until": paused_until}
+        except (TypeError, ValueError):
+            log.warning("Ignoring invalid ai_auto_paused_until setting")
     user_id = int(config.get("user_id") or next(iter(ADMIN_IDS)))
-    pairs = [p for p in (config.get("pairs") or settings["pairs"][:4])][:6]
+    allowed_pairs = {str(p).upper() for p in settings.get("pairs", [])}
+    requested_pairs = config.get("pairs") or list(allowed_pairs)[:4]
+    pairs = [str(p).upper() for p in requested_pairs if str(p).upper() in allowed_pairs][:6]
+    if not pairs:
+        return {"skipped": "no valid trading pairs configured", "allowed_pairs": sorted(allowed_pairs)}
     confidence_min = float(config.get("confidence_min", 80))
     max_open = int(config.get("max_open", 3))
     volume = float(config.get("volume", 0.01))
@@ -228,7 +253,25 @@ async def run_cycle(context=None) -> dict:
                 decisions.append({"pair": pair, "side": "SKIP", "reason": f"building live candle history ({len(candles)}/12 bars so far — ready in a few hours)"})
                 continue
             quote = await mt5_engine.get_quote(pair, settings)
-            decision = await _ask_ai(candles, quote, pair)
+            # Multi-timeframe technical confirmation: higher timeframes must not
+            # materially oppose the AI's proposed direction.
+            mtf = {}
+            mtf_sides = {}
+            for tf in ("5m", "15m", "1h", "4h"):
+                try:
+                    tf_candles = candles if tf == "15m" else await mt5_engine.get_candles(pair, tf, 100, settings)
+                    if len(tf_candles) >= 50:
+                        # Reject stale higher-timeframe candles (up to 3h for H1,
+                        # 12h for H4); do not trade on a frozen feed.
+                        max_age = {"5m": 20, "15m": 45, "1h": 180, "4h": 720}[tf]
+                        if (time.time() - int(tf_candles[-1].get("time") or 0)) / 60 > max_age:
+                            continue
+                        mtf[tf] = analysis_engine.analyze_timeframe(tf_candles)
+                        structure = str(mtf[tf].get("trend", "RANGE")).upper()
+                        mtf_sides[tf] = "BUY" if structure == "BULLISH" else "SELL" if structure == "BEARISH" else "WAIT"
+                except (RuntimeError, ValueError, KeyError, TypeError):
+                    continue
+            decision = await _ask_ai(candles, quote, pair, {tf: {"structure": a.get("trend"), "bos_choch": a.get("bos_choch"), "rsi": a.get("rsi"), "ema20": a.get("ema20"), "ema50": a.get("ema50"), "atr": a.get("atr")} for tf, a in mtf.items()})
             if decision is None:
                 decisions.append({"pair": pair, "side": "ERROR", "reason": "AI returned unparseable answer"})
                 continue
@@ -237,15 +280,53 @@ async def run_cycle(context=None) -> dict:
             await db.set_setting(f"ai_auto_last:{pair}", now)
             if decision["side"] == "WAIT" or decision["confidence"] < confidence_min:
                 continue
+            # Require 1h/4h trend alignment; missing higher-TF data means no trade.
+            higher = [mtf_sides.get(tf, "WAIT") for tf in ("1h", "4h")]
+            if any(side != decision["side"] for side in higher):
+                decisions.append({"pair": pair, "side": "SKIP", "reason": f"higher-timeframe disagreement (1h={higher[0]}, 4h={higher[1]})"})
+                continue
+            # Respect the existing economic calendar filter when enabled.
+            news = await news_engine.news_guard(pair, "DEMO", settings)
+            if news and news.get("blocked"):
+                decisions.append({"pair": pair, "side": "SKIP", "reason": f"high-impact news window: {news.get('event', {}).get('title', 'event')}"})
+                continue
+            # Enforce a configurable daily trade cap.
+            max_daily = max(1, min(50, int(config.get("max_daily_trades", 8))))
+            day_start = datetime.now(timezone.utc).strftime("%Y-%m-%d 00:00:00")
+            async with _db_write() as conn:
+                cur = await conn.execute("SELECT COUNT(*) FROM trades WHERE user_id=? AND mode='DEMO' AND opened_at>=? AND json_extract(meta,'$.ai_auto')=1", (user_id, day_start))
+                daily_count = int((await cur.fetchone())[0] or 0)
+            if daily_count >= max_daily:
+                decisions.append({"pair": pair, "side": "SKIP", "reason": f"daily AI trade limit reached ({max_daily})"})
+                break
+            # Keep position size fixed: model confidence is not a reliable basis for leverage.
             trade_volume = volume
-            if decision["confidence"] >= float(config.get("high_confidence_threshold", 90)):
-                trade_volume = min(volume * float(config.get("high_confidence_multiplier", 2)), 1.0)
             if len(open_auto) + (1 if executed else 0) >= max_open:
                 decisions.append({"pair": pair, "side": "SKIP", "reason": f"max open AI demo trades ({max_open}) reached"})
                 break
             spec = await mt5_engine.get_symbol_spec(pair, settings)
             pip = _pip_size(spec)
-            entry = quote["ask"] if decision["side"] == "BUY" else quote["bid"]
+            sl_pips = float(decision["sl_pips"])
+            tp_pips = float(decision["tp_pips"])
+            # Reject malformed/over-sized model outputs and weak reward-to-risk setups.
+            if not (1.0 <= sl_pips <= 60.0 and 1.0 <= tp_pips <= 300.0):
+                decisions.append({"pair": pair, "side": "SKIP", "reason": "AI stop/target distance outside configured limits"})
+                continue
+            if tp_pips / sl_pips < 1.5:
+                decisions.append({"pair": pair, "side": "SKIP", "reason": "reward-to-risk below 1:1.5"})
+                continue
+            bid, ask = float(quote["bid"]), float(quote["ask"])
+            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask >= bid):
+                decisions.append({"pair": pair, "side": "SKIP", "reason": "invalid market quote"})
+                continue
+            spread = ask - bid
+            if spread > sl_pips * pip * 0.10:
+                decisions.append({"pair": pair, "side": "SKIP", "reason": "spread is too large relative to stop loss"})
+                continue
+            if any(str(t.get("pair", "")).upper() == pair.upper() for t in open_auto):
+                decisions.append({"pair": pair, "side": "SKIP", "reason": "an AI trade is already open on this pair"})
+                continue
+            entry = ask if decision["side"] == "BUY" else bid
             sl = entry - decision["sl_pips"] * pip if decision["side"] == "BUY" else entry + decision["sl_pips"] * pip
             tp = entry + decision["tp_pips"] * pip if decision["side"] == "BUY" else entry - decision["tp_pips"] * pip
             digits = int(spec.get("digits") or 5)
@@ -296,10 +377,14 @@ async def get_config() -> dict:
         "max_open": int(config.get("max_open", 3)),
         "volume": float(config.get("volume", 0.01)),
         "high_confidence_threshold": float(config.get("high_confidence_threshold", 90)),
-        "high_confidence_multiplier": float(config.get("high_confidence_multiplier", 2)),
+        "high_confidence_multiplier": 1.0,
         "profit_lock_pct": float(config.get("profit_lock_pct", 1.0)),
         "max_loss_pct": float(config.get("max_loss_pct", 1.0)),
         "max_daily_loss_pct": float(config.get("max_daily_loss_pct", 3.0)),
+        "max_daily_trades": int(config.get("max_daily_trades", 8)),
+        "breakeven_trigger_pips": float(config.get("breakeven_trigger_pips", 20.0)),
+        "trailing_start_pips": float(config.get("trailing_start_pips", 30.0)),
+        "trailing_distance_pips": float(config.get("trailing_distance_pips", 15.0)),
         "ai_ready": bool(ai.get("api_key")) and bool(ai.get("enabled")),
         "ai_model": ai.get("model"),
         "ai_base_url": ai.get("base_url"),
@@ -318,7 +403,10 @@ async def set_config(payload: dict) -> dict:
     if "max_open" in payload:
         config["max_open"] = max(1, min(10, int(payload["max_open"])))
     if "volume" in payload:
-        config["volume"] = max(0.01, min(1.0, float(payload["volume"])))
+        value = float(payload["volume"])
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("Volume must be a positive finite number.")
+        config["volume"] = max(0.01, min(1.0, value))
     if "high_confidence_threshold" in payload:
         config["high_confidence_threshold"] = max(0.0, min(100.0, float(payload["high_confidence_threshold"])))
     if "high_confidence_multiplier" in payload:
@@ -329,6 +417,14 @@ async def set_config(payload: dict) -> dict:
         config["max_loss_pct"] = max(0.0, min(50.0, float(payload["max_loss_pct"])))
     if "max_daily_loss_pct" in payload:
         config["max_daily_loss_pct"] = max(0.0, min(50.0, float(payload["max_daily_loss_pct"])))
+    if "max_daily_trades" in payload:
+        config["max_daily_trades"] = max(1, min(50, int(payload["max_daily_trades"])))
+    for key, default, low, high in (("breakeven_trigger_pips", 20.0, 1.0, 500.0), ("trailing_start_pips", 30.0, 1.0, 1000.0), ("trailing_distance_pips", 15.0, 1.0, 500.0)):
+        if key in payload:
+            value = float(payload[key])
+            if not math.isfinite(value):
+                raise ValueError(f"{key} must be finite")
+            config[key] = max(low, min(high, value))
     await db.set_setting("ai_auto_trade", config)
     return await get_config()
 
@@ -395,6 +491,48 @@ async def manage_ai_trades(context=None) -> dict:
             if pnl is None:
                 continue
             reason = None
+            # DEMO-only server-managed breakeven/trailing protection. Stops are
+            # persisted in the trade row and evaluated against executable quotes.
+            try:
+                spec = await mt5_engine.get_symbol_spec(trade["pair"], settings)
+                pip = _pip_size(spec)
+                quote = await mt5_engine.get_quote(trade["pair"], settings)
+                mark = float(quote["bid"] if trade["side"] == "BUY" else quote["ask"])
+                entry = float(trade["entry"])
+                move_pips = (mark - entry) / pip if trade["side"] == "BUY" else (entry - mark) / pip
+                sl = float(trade.get("stop_loss") or 0)
+                tp = float(trade.get("take_profit") or 0)
+                hit_sl = sl > 0 and (mark <= sl if trade["side"] == "BUY" else mark >= sl)
+                hit_tp = tp > 0 and (mark >= tp if trade["side"] == "BUY" else mark <= tp)
+                if hit_sl or hit_tp:
+                    result = await demo_engine.close_demo_trade(trade, settings)
+                    closed.append({"trade_id": trade["id"], "pair": trade["pair"], "pnl": result["pnl"], "reason": "stop loss" if hit_sl else "take profit"})
+                    await telegram_notify.notify_trade_closed(user_id, trade, result["pnl"])
+                    continue
+                new_sl = sl
+                be_trigger = float(config.get("breakeven_trigger_pips", 20.0))
+                trail_start = float(config.get("trailing_start_pips", 30.0))
+                trail_dist = float(config.get("trailing_distance_pips", 15.0))
+                if move_pips >= be_trigger:
+                    be = entry
+                    if trade["side"] == "BUY":
+                        new_sl = max(new_sl, be)
+                    else:
+                        new_sl = min(new_sl, be) if new_sl > 0 else be
+                if move_pips >= trail_start:
+                    candidate = mark - trail_dist * pip if trade["side"] == "BUY" else mark + trail_dist * pip
+                    if trade["side"] == "BUY":
+                        new_sl = max(new_sl, candidate)
+                    else:
+                        new_sl = min(new_sl, candidate) if new_sl > 0 else candidate
+                if new_sl > 0 and not math.isclose(new_sl, sl, rel_tol=0, abs_tol=pip * 0.1):
+                    digits = int(spec.get("digits") or 5)
+                    async with _db_write() as conn:
+                        await conn.execute("UPDATE trades SET stop_loss=? WHERE id=? AND status='OPEN'", (round(new_sl, digits), trade["id"]))
+                        await conn.commit()
+                    trade["stop_loss"] = round(new_sl, digits)
+            except (RuntimeError, ValueError, KeyError, TypeError, aiosqlite.Error) as exc:
+                log.debug("AI demo stop management skipped for trade %s: %s", trade.get("id"), exc)
             if profit_lock_pct and pnl >= balance * profit_lock_pct / 100:
                 reason = "profit lock"
             elif max_loss_pct and pnl <= -balance * max_loss_pct / 100:
