@@ -453,6 +453,23 @@ async def analyze(pair: str, user: dict = Depends(current_user)) -> dict:
         raise HTTPException(502, str(exc)) from exc
 
 
+@app.get("/api/live-quotes")
+async def live_quotes(pairs: str = "", user: dict = Depends(current_user)) -> list[dict]:
+    """Lightweight bid/ask feed for the home market-watch card (max 6 pairs)."""
+    settings = await db.get_settings()
+    requested = [p.strip().upper() for p in str(pairs).split(",") if p.strip()]
+    pairs_list = requested or (await accessible_pairs(user, settings))[:4]
+    pairs_list = pairs_list[:6]
+    out = []
+    for pair in pairs_list:
+        try:
+            q = await mt5_engine.get_quote(pair, settings)
+            out.append({"pair": pair, "bid": q.get("bid"), "ask": q.get("ask"), "spread": round(float(q.get("ask", 0)) - float(q.get("bid", 0)), 5)})
+        except (RuntimeError, ValueError):
+            out.append({"pair": pair, "error": "n/a"})
+    return out
+
+
 @app.get("/api/trackers")
 async def trackers(user: dict = Depends(current_user)) -> list[dict]:
     await require_feature("trackers")
