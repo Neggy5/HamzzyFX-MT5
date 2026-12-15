@@ -1541,11 +1541,29 @@ async def post_init(application: Application) -> None:
             application.job_queue.run_repeating(refresh_news_feed, interval=30, first=0, name="news-feed-refresh")
             application.job_queue.run_repeating(ai_auto_cycle_job, interval=300, first=60, name="ai-auto-demo-cycle")
             application.job_queue.run_repeating(ai_auto_tick_job, interval=60, first=20, name="ai-auto-tick")
+            application.job_queue.run_repeating(ai_auto_manage_job, interval=60, first=90, name="ai-auto-manage")
         app_tz = ZoneInfo(TIMEZONE)
         application.job_queue.run_daily(daily_news, time=local_time(hour=7, minute=0, tzinfo=app_tz), name="daily-news")
         application.job_queue.run_repeating(weekly_reports, interval=60, first=5, name="weekly-user-reports")
         application.job_queue.run_daily(ai_daily_report_job, time=local_time(hour=20, minute=0, tzinfo=app_tz), name="ai-daily-report")
         application.job_queue.run_daily(trial_reminders, time=local_time(hour=9, minute=0, tzinfo=app_tz), name="trial-reminders")
+
+
+async def ai_auto_manage_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Fast profit/loss management: close AI demo trades on profit lock / max loss / TP-SL every minute."""
+    from backend import auto_trader, db
+    config = await db.get_setting("ai_auto_trade", {})
+    if not config.get("enabled"):
+        return
+    async with execution_leadership() as leader:
+        if not leader:
+            return
+        try:
+            managed = await auto_trader.manage_ai_trades()
+            if managed.get("closed"):
+                log.info("AI auto-manage closed: %s", json.dumps(managed["closed"])[:300])
+        except Exception as exc:
+            log.warning("AI auto-manage tick failed: %s", safe_error(exc))
 
 
 async def ai_auto_cycle_job(context: ContextTypes.DEFAULT_TYPE) -> None:
