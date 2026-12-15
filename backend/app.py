@@ -516,7 +516,26 @@ async def voice_query(payload: dict, user: dict = Depends(current_user)) -> dict
                     currency = (await mt5_engine.get_account_info())["currency"]
         except RuntimeError:
             pass
-        return {"answer": f"Your recorded closed trade P/L today is {pnl:.2f} {currency}, across {len(day_rows)} closed trade(s). You have {opened} open recorded trade(s).", "source": "SQLite user trade history", "pnl": round(pnl, 2), "closed_trades": len(day_rows), "open_trades": opened}
+        answer = f"Your recorded closed trade P/L today is {pnl:.2f} {currency}, across {len(day_rows)} closed trade(s). You have {opened} open recorded trade(s)."
+        return {"answer": answer, "source": "SQLite user trade history", "pnl": round(pnl, 2), "closed_trades": len(day_rows), "open_trades": opened}
+    # AI-powered answer with live account context (falls back to the built-in hint).
+    try:
+        summary = await demo_engine.demo_summary(user["id"])
+        rows = await db.user_trades(user["id"], limit=500)
+        today = datetime.now(timezone.utc).date().isoformat()
+        day_rows = [row for row in rows if row["status"] == "CLOSED" and str(row.get("closed_at") or "").startswith(today)]
+        context = (
+            f"Live demo account: balance {float(summary.get('balance') or 0):.2f} {summary.get('currency') or 'USD'}, "
+            f"equity {float(summary.get('equity') or 0):.2f}, open demo trades {summary.get('open_trades', 0)}. "
+            f"Today: {len(day_rows)} closed recorded trade(s), P/L {sum(float(r['pnl']) for r in day_rows):.2f}."
+        )
+        ai_answer = await ai_engine.ask_teacher(
+            f"You are the HamzzyFX trading assistant answering a spoken question. Reply in 2-3 short spoken sentences, plain English. "
+            f"Account context: {context}. Question: {text}")
+        if ai_answer:
+            return {"answer": ai_answer, "source": "AI assistant", "ai": True}
+    except Exception:
+        log.warning("voice_query AI fallback failed")
     return {"answer": "I can answer recorded profit, loss, balance and equity questions right now. Ask: What is my profit today?", "source": "built-in voice query"}
 
 
